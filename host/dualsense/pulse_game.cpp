@@ -400,33 +400,25 @@ static void put_mode(uint8_t *p, int trigger, const Raw &e) {
         d[1] = (uint8_t)std::clamp(st, 1, 8);
         break;
     }
-    case 0x22: {   // bow / slingshot: PS5 mode 2 weapon (resists over start..end, then gives way)
+    case 0x22: {   // bow / slingshot: like L2, a steady resistance instead of a gun-trigger break
         uint32_t z = raw_zones(e);
         if (!z) break;
-        int s = 0, en = 9;
+        int s = 0;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
-        for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
         int fs = (e.b[3] & 7) + 1, fe = ((e.b[3] >> 3) & 7) + 1;
-        int a = std::clamp(s, 2, 7);
-        int b = std::clamp(std::max(en, a + 1), a + 1, 8);
-        mode = 2;
-        d[0] = (uint8_t)a;
-        d[1] = (uint8_t)b;
-        d[2] = (uint8_t)std::clamp(std::max(fs, fe), 1, 8);
+        mode = 1;
+        d[0] = (uint8_t)std::clamp(s, 0, 9);
+        d[1] = (uint8_t)std::clamp(std::max(fs, fe), 1, 8);
         break;
     }
-    case 0x25: {   // weapon
+    case 0x25: {   // weapon: steady resistance from the start zone (no break/click)
         uint32_t z = raw_zones(e);
         if (!z) break;
-        int s = 0, en = 9;
+        int s = 0;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
-        for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
-        int a = std::clamp(s, 2, 7);
-        int b = std::clamp(std::max(en, a + 1), a + 1, 8);
-        mode = 2;
-        d[0] = (uint8_t)a;
-        d[1] = (uint8_t)b;
-        d[2] = (uint8_t)std::clamp((int)e.b[3] + 1, 1, 8);
+        mode = 1;
+        d[0] = (uint8_t)std::clamp(s, 0, 9);
+        d[1] = (uint8_t)std::clamp((int)e.b[3] + 1, 1, 8);
         break;
     }
     case 0x26: {   // vibration: position, amplitude, frequency
@@ -677,9 +669,9 @@ struct Daemon {
             }
         }
         int buttons = 0;
-        if (p.held & PAD_SQUARE) buttons |= 1;
-        if (p.held & PAD_CROSS) buttons |= 2;
-        if (p.held & PAD_CIRCLE) buttons |= 4;
+        if (p.held & PAD_CROSS) buttons |= 1;    // N64 B (Switch B / south): sword, cancel/back
+        if (p.held & PAD_CIRCLE) buttons |= 2;   // N64 A (Switch A / east): action / confirm
+        if (p.held & PAD_CROSS) buttons |= 4;
         if (p.held & PAD_TRIANGLE) buttons |= 8;
         if (p.held & PAD_L1) buttons |= 16;
         if (p.held & PAD_R1) buttons |= 32;
@@ -803,7 +795,7 @@ struct Daemon {
         if (entered_any({"InterruptFallFromRidable", "ForceDismount"})) play(Fx::Down, 1.2f);
         if (entered("InterruptDrown")) play(Fx::DeathDrown, 0.8f);
         if (entered("InterruptHammer")) { play(Fx::Hammer); quad.pulse(now, 8, 8, 30, 160); }
-        if (entered("PickUp")) play(Fx::PickUp);
+        if (entered("PickUp")) { play(Fx::PickUp); if (g_stats) hos_log("pulse: verb PickUp"); }
         if (entered("AttachChemical") || entered("InterruptLightChemical")) { play(Fx::Ignite); flash(255, 140, 40, 300); }
         if (entered("Fishing")) play(Fx::Cast);
         if (entered("ChangeLure")) play(Fx::PickUp);
@@ -963,7 +955,7 @@ struct Daemon {
                     bool left_foot = ((long)floor(iron_ph) & 1) == 0;
                     float pan = left_foot ? -0.5f : 0.5f;
                     if (iron) play(Fx::Footstep, 1.0f, 1, pan);
-                    else play(Fx::Footstep, std::clamp(0.48f + speed * 0.055f, 0.52f, 0.85f), 1, pan);
+                    else play(Fx::Footstep, std::clamp(0.27f + speed * 0.03f, 0.29f, 0.46f), 1, pan);
                 }
             }
         }
@@ -1004,8 +996,8 @@ struct Daemon {
                     next_beat = now + (critical ? 650 : 1000);
                 }
                 if (busy) tr = tl = raw_off();
-                tr = raw_scale(tr, 1.0f);     // triggers.R2
-                tl = raw_scale(tl, 0.75f);    // triggers.L2
+                tr = raw_scale(tr, 0.45f);    // triggers.R2: gentle, L2-like damping
+                tl = raw_scale(tl, 0.45f);    // triggers.L2: lighter than the upstream 0.75
                 quad.apply(now, tr, tl);
                 if (now < r_tick_until) tr = raw_vibration(3, 6, 60);
                 if (now < l_kick_until) tl = raw_vibration(0, 8, 35);
@@ -1038,6 +1030,10 @@ struct Daemon {
             play(Fx::Coin, 1, d >= 50 ? 4 : d >= 20 ? 3 : d >= 5 ? 2 : 1);
             flash(255, 170, 0, 220);
         } else if (last_rupee >= 0 && rupee >= 0 && rupee < last_rupee) play(Fx::CoinSpend);
+        if (g_stats) {
+            static int last_log_rupee = -2;
+            if (rupee != last_log_rupee) { last_log_rupee = rupee; hos_log("pulse: rupee=%d (prev %d) mp=%d ammo=%d", rupee, last_rupee, mp, ammo); }
+        }
         last_rupee = rupee;
 
         if (last_mp >= 0 && mp < last_mp) {
@@ -1082,8 +1078,7 @@ struct Daemon {
         if (paused) {
             if ((buttons & 2) && !(prev_buttons & 2)) play(Fx::MenuConfirm);
             if ((buttons & 4) && !(prev_buttons & 4)) play(Fx::MenuBack);
-            if ((buttons & 16) && !(prev_buttons & 16)) play(Fx::PageFlip, 1, 1);
-            if ((buttons & 32) && !(prev_buttons & 32)) play(Fx::PageFlip, 1, 2);
+            // L1/R1 page flips: no haptic (the game's own page sound is enough)
         }
 
         // audio layer gains
