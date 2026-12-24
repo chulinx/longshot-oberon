@@ -616,6 +616,16 @@ struct Daemon {
     void play(Fx fx, float st = 1.0f, int n = 1, float pan = 0.0f) { hx().Play(fx, st, n, pan); }
 
     void tick(void) {
+        if (g_stats) {
+            static int64_t next_hb = 0;
+            const int64_t t = ms_now();
+            if (t >= next_hb) {
+                next_hb = t + 3000;
+                int32_t hu = -1, hh = -1;
+                const bool pad_ok = pad_player_ids(0, &hu, &hh);
+                hos_log("pulse: tick alive ready=%d pad=%d handle=%d", (int)game_ready(), (int)pad_ok, (int)hh);
+            }
+        }
         if (!game_ready()) return;
         gd.init(kMain);
         // pad owner / handle (the same player 0 platform.c drives)
@@ -657,6 +667,14 @@ struct Daemon {
         const bool released_l = (p.held & PAD_L1) == 0 && (p.held & PAD_R1) == 0;
 
         GameState s = read_state();
+        if (g_stats) {
+            static int64_t next_st = 0;
+            static int last_in = -1;
+            if (now >= next_st || (int)s.in_game != last_in) {
+                next_st = now + 3000; last_in = s.in_game;
+                hos_log("pulse: state in_game=%d life=%d/%d fov=%.1f link=0x%llx", (int)s.in_game, s.life, s.life_max, s.fov, (unsigned long long)s.link);
+            }
+        }
         if (!s.in_game) { send_light(20, 20, 40); send_triggers(raw_off(), raw_off()); return; }
 
         // ---------- strings / world / verbs ----------
