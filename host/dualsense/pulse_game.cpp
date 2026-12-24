@@ -78,7 +78,10 @@ static bool rdstr(uint64_t a, char *out, size_t cap) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // game build 1.1.1 (E0F3CCFA) addresses (Oot.cs / GameData.cs / Daemon.cs in pulse-of-time)
-static const uint64_t kMain = 0x80000000ULL;
+/* main is the module after rtld: on the PS5 image it sits at 0x80020000 (0x80000000 is rtld; image.bin has
+   MOD0 at file offset 0x3C6705C = main 0x80020000 + 0x3C4705C). The earlier 0x80000000 made game_ready()
+   read the wrong bytes, so the whole game-state thread never ran. */
+static const uint64_t kMain = 0x80020000ULL;
 static const uint64_t kMod0 = 0x3C4705C, kVtLinkObj = 0x4B25E18, kVtParam = 0x4B63438, kCameraPtr = 0x4E98068;
 static const uint64_t kWorldMgr = 0x4E7EAB0, kGdMgr = 0x4C7E180, kGdIntEntry = 0xC8, kActorMgr = 0x4E90D90;
 
