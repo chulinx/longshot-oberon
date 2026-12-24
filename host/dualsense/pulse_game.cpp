@@ -385,69 +385,89 @@ static uint32_t raw_zones(const Raw &r) { return (uint32_t)r.b[1] | ((uint32_t)r
 static void put_mode(uint8_t *p, int trigger, const Raw &e) {
     std::memset(p, 0, 120);
     p[0] = 0x03;   // both L2 (bit 0) and R2 (bit 1) written
-    const int t = trigger;   // 0 = L2, 1 = R2
+    uint8_t *d = p + 16 + 56 * trigger;   // command block at +8, its data 8 bytes in
     uint32_t mode = 0;
-    uint8_t *m = p + 8 + 56 * t;
-    uint8_t *d = p + 16 + 56 * t;
     switch (e.b[0]) {
-    case 0x21: {   // rigid / multi-position feedback: map the 10 zone forces
-        mode = 4;
+    case 0x21: {   // feedback / slope: PS5 mode 1 resists from one position at one strength
+        uint32_t z = raw_zones(e);
+        if (!z) break;
         uint32_t force = (uint32_t)e.b[3] | ((uint32_t)e.b[4] << 8) | ((uint32_t)e.b[5] << 16) | ((uint32_t)e.b[6] << 24);
-        uint32_t z = raw_zones(e);
-        for (int i = 0; i < 10; i++) d[i] = (z >> i & 1) ? (uint8_t)(((force >> (3 * i)) & 7) + 1) : 0;
-        break;
-    }
-    case 0x25: {   // weapon: start/end zone and force
-        mode = 2;
-        uint32_t z = raw_zones(e);
-        int s = 0, en = 9;
-        for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
-        for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
-        d[0] = (uint8_t)std::clamp(s, 0, 8), d[1] = (uint8_t)std::clamp(en, 1, 8), d[2] = (uint8_t)((e.b[3] & 7) + 1);
-        break;
-    }
-    case 0x26: {   // vibration: position, amplitude, frequency
-        mode = 3;
-        uint32_t z = raw_zones(e);
         int s = 0;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
-        uint32_t amps = (uint32_t)e.b[3] | ((uint32_t)e.b[4] << 8) | ((uint32_t)e.b[5] << 16) | ((uint32_t)e.b[6] << 24);
-        int amp = (int)((amps >> (3 * s)) & 7) + 1;
-        d[0] = (uint8_t)s, d[1] = (uint8_t)std::clamp(amp, 1, 8), d[2] = e.b[9] ? e.b[9] : 30;
+        int st = (int)((force >> (3 * s)) & 7) + 1;
+        mode = 1;
+        d[0] = (uint8_t)std::clamp(s, 0, 9);
+        d[1] = (uint8_t)std::clamp(st, 1, 8);
         break;
     }
-    case 0x22: {   // bow: start..end with a stronger snap at the end; PS5 mode 4 zones
-        mode = 4;
+    case 0x22: {   // bow / slingshot: PS5 mode 2 weapon (resists over start..end, then gives way)
         uint32_t z = raw_zones(e);
+        if (!z) break;
         int s = 0, en = 9;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
         for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
         int fs = (e.b[3] & 7) + 1, fe = ((e.b[3] >> 3) & 7) + 1;
-        for (int i = std::clamp(s, 0, 9); i <= std::clamp(en, s, 9); i++)
-            d[i] = (uint8_t)std::clamp(i == en ? fe : fs, 1, 8);
+        int a = std::clamp(s, 2, 7);
+        int b = std::clamp(std::max(en, a + 1), a + 1, 8);
+        mode = 2;
+        d[0] = (uint8_t)a;
+        d[1] = (uint8_t)b;
+        d[2] = (uint8_t)std::clamp(std::max(fs, fe), 1, 8);
         break;
     }
-    case 0x23: {   // galloping: approximate with a vibration at the given frequency
-        mode = 3;
+    case 0x25: {   // weapon
         uint32_t z = raw_zones(e);
+        if (!z) break;
+        int s = 0, en = 9;
+        for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
+        for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
+        int a = std::clamp(s, 2, 7);
+        int b = std::clamp(std::max(en, a + 1), a + 1, 8);
+        mode = 2;
+        d[0] = (uint8_t)a;
+        d[1] = (uint8_t)b;
+        d[2] = (uint8_t)std::clamp((int)e.b[3] + 1, 1, 8);
+        break;
+    }
+    case 0x26: {   // vibration: position, amplitude, frequency
+        uint32_t z = raw_zones(e);
+        if (!z) break;
         int s = 0;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
-        d[0] = (uint8_t)s, d[1] = 5, d[2] = e.b[4] ? e.b[4] : 20;
+        uint32_t amps = (uint32_t)e.b[3] | ((uint32_t)e.b[4] << 8) | ((uint32_t)e.b[5] << 16) | ((uint32_t)e.b[6] << 24);
+        mode = 3;
+        d[0] = (uint8_t)std::clamp(s, 0, 9);
+        d[1] = (uint8_t)std::clamp((int)((amps >> (3 * s)) & 7) + 1, 1, 8);
+        d[2] = (uint8_t)std::clamp((int)(e.b[9] ? e.b[9] : 30), 1, 255);
         break;
     }
-    case 0x27: {   // machine: alternate amplitudes -> vibration approximation
-        mode = 3;
+    case 0x23: {   // galloping: approximate with vibration at the given frequency
         uint32_t z = raw_zones(e);
+        if (!z) break;
+        int s = 0;
+        for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
+        mode = 3;
+        d[0] = (uint8_t)std::clamp(s, 0, 9);
+        d[1] = 5;
+        d[2] = (uint8_t)std::clamp((int)(e.b[4] ? e.b[4] : 20), 1, 255);
+        break;
+    }
+    case 0x27: {   // machine: approximate with vibration at the given frequency
+        uint32_t z = raw_zones(e);
+        if (!z) break;
         int s = 0;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
         int a = std::max((e.b[3] & 7), ((e.b[3] >> 3) & 7)) + 1;
-        d[0] = (uint8_t)s, d[1] = (uint8_t)std::clamp(a, 1, 8), d[2] = e.b[4] ? e.b[4] : 30;
+        mode = 3;
+        d[0] = (uint8_t)std::clamp(s, 0, 9);
+        d[1] = (uint8_t)std::clamp(a, 1, 8);
+        d[2] = (uint8_t)std::clamp((int)(e.b[4] ? e.b[4] : 30), 1, 255);
         break;
     }
-    default: mode = 0; break;
+    default: break;
     }
-    const uint8_t mb[4] = {(uint8_t)mode, 0, 0, 0};
-    memcpy(m, mb, 4);
+    uint32_t m = mode;
+    std::memcpy(p + 8 + 56 * trigger, &m, 4);
 }
 
 struct Quad {
@@ -536,7 +556,7 @@ static void send_triggers(const Raw &r, const Raw &l) {
     const int rc = scePadSetTriggerEffect(g_handle, p);
     if (rc < 0) {
         static int warned = 0;
-        if (warned++ < 3) hos_log("pulse: scePadSetTriggerEffect failed 0x%08x", (unsigned)rc);
+        if (warned++ < 8) hos_log("pulse: scePadSetTriggerEffect failed 0x%08x (R2=%s)", (unsigned)rc, "");
     }
 }
 static void send_light(float r, float g, float b) {
@@ -594,6 +614,7 @@ struct Daemon {
     int64_t last_tick_ms = 0, air_min_at = 0, jolt_until = 0, r_tick_until = 0, l_kick_until = 0;
     float min_vy = 0;
     double iron_ph = 0;
+    bool in_air = false;
     Quad quad;
     std::string last_error;
     bool logged_ok = false;
@@ -660,6 +681,13 @@ struct Daemon {
             }
         }
         const float pull = p.r2;
+        if (g_stats) {
+            static uint32_t last_held = 0;
+            if (p.held != last_held) {
+                last_held = p.held;
+                hos_log("pulse: pad held 0x%08x l2=%.2f r2=%.2f", p.held, p.l2, p.r2);
+            }
+        }
         int buttons = 0;
         if (p.held & PAD_SQUARE) buttons |= 1;
         if (p.held & PAD_CROSS) buttons |= 2;
@@ -924,31 +952,32 @@ struct Daemon {
         if (charge >= 100 && !full_charge) { play(Fx::Detent); quad.pulse(now, 3, 3, 250, 25); flash(140, 200, 255, 120); full_charge = true; }
         if (charge < 100) full_charge = false;
 
-        // landing by fall speed and iron-boot steps (Daemon.cs)
-        if (s.vy < -1.0f) { if (s.vy < min_vy) min_vy = s.vy; air_min_at = now; }
-        else if (min_vy < -5.0f && fabsf(s.vy) < 0.5f) {
-            float st = std::clamp((-min_vy - 4.0f) / 12.0f, 0.2f, 1.2f);
-            play(Fx::Land, st * (iron ? 1.4f : 1.0f));
-            if (st > 0.5f) jolt_until = std::max(jolt_until, now + 90);
-            min_vy = 0;
-        } else if (now - air_min_at > 1500) min_vy = 0;
+        // ---- air / landing by fall speed (Daemon.cs, threshold lowered so normal jumps register here) ----
+        if (s.vy < -1.0f || s.vy > 1.8f) {
+            if (!in_air) { in_air = true; air_min_at = now; min_vy = 0; }
+            if (s.vy < min_vy) min_vy = s.vy;
+        }
+        if (in_air) {
+            if (fabsf(s.vy) < 0.75f && min_vy < -1.2f && now - air_min_at > 100) {
+                float st = std::clamp((-min_vy - 0.8f) / 6.0f, 0.35f, 1.15f);
+                play(Fx::Land, st * (iron ? 1.4f : 1.0f));
+                if (g_stats) hos_log("pulse: land vy=%.2f st=%.2f", min_vy, st);
+                in_air = false; min_vy = 0; iron_ph = 0;
+            } else if (now - air_min_at > 1500) { in_air = false; min_vy = 0; }
+        }
+        // ---- walking / running / iron-boot steps (no trigger chatter: coils only) ----
         {
-            const bool grounded = fabsf(s.vy) < 0.5f && !under && !ride && !swim && !climb && !crawl && !cliff;
+            const bool grounded = !in_air && fabsf(s.vy) < 0.75f && !under && !ride && !swim && !climb && !crawl && !cliff;
             if (grounded && speed > 0.45f && !paused && !busy && !hands_busy) {
                 double before = iron_ph;
-                iron_ph += speed * 0.75 * dt;
+                iron_ph += (1.4f + speed * 0.55f) * dt;
                 if (floor(iron_ph) != floor(before)) {
                     bool left_foot = ((long)floor(iron_ph) & 1) == 0;
-                    if (iron) {
-                        play(Fx::Footstep, 1.0f, 1, left_foot ? -0.55f : 0.55f);
-                        quad.pulse(now, left_foot ? 3 : 1, left_foot ? 1 : 3, 35, 70);
-                    } else {
-                        float st = std::clamp(0.34f + speed * 0.045f, 0.36f, 0.62f);
-                        play(Fx::Footstep, st, 1, left_foot ? -0.5f : 0.5f);
-                        if (speed > 2.5f) quad.pulse(now, left_foot ? 1 : 0, left_foot ? 0 : 1, 55, 40);
-                    }
+                    float pan = left_foot ? -0.5f : 0.5f;
+                    if (iron) play(Fx::Footstep, 1.0f, 1, pan);
+                    else play(Fx::Footstep, std::clamp(0.48f + speed * 0.055f, 0.52f, 0.85f), 1, pan);
                 }
-            } else if (!grounded) iron_ph = 0;
+            }
         }
 
         // ---------- triggers (Daemon.cs full hand feel + Actions.cs movement overrides) ----------
@@ -992,7 +1021,6 @@ struct Daemon {
                 quad.apply(now, tr, tl);
                 if (now < r_tick_until) tr = raw_vibration(3, 6, 60);
                 if (now < l_kick_until) tl = raw_vibration(0, 8, 35);
-                if (now < jolt_until) tr = tl = raw_vibration(0, 8, 45);
             }
             send_triggers(tr, tl);
         }
@@ -1061,13 +1089,13 @@ struct Daemon {
         last_hour = hour;
 
         // menu ticks
-        if (paused != was_paused) { play(paused ? Fx::MenuOpen : Fx::MenuClose); quad.pulse(now, 2, 2, 60, 50); }
+        if (paused != was_paused) play(paused ? Fx::MenuOpen : Fx::MenuClose);
         was_paused = paused;
         if (paused) {
-            if ((buttons & 2) && !(prev_buttons & 2)) { play(Fx::MenuConfirm); quad.pulse(now, 3, 3, 80, 40); }
+            if ((buttons & 2) && !(prev_buttons & 2)) play(Fx::MenuConfirm);
             if ((buttons & 4) && !(prev_buttons & 4)) play(Fx::MenuBack);
-            if ((buttons & 16) && !(prev_buttons & 16)) { play(Fx::PageFlip, 1, 1); quad.pulse(now, 4, 0, 60, 50); }
-            if ((buttons & 32) && !(prev_buttons & 32)) { play(Fx::PageFlip, 1, 2); quad.pulse(now, 0, 4, 60, 50); }
+            if ((buttons & 16) && !(prev_buttons & 16)) play(Fx::PageFlip, 1, 1);
+            if ((buttons & 32) && !(prev_buttons & 32)) play(Fx::PageFlip, 1, 2);
         }
 
         // audio layer gains

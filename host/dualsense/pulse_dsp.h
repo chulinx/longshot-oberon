@@ -111,7 +111,7 @@ public:
     static constexpr int Rate = 48000;
     float Gain = 1.0f, SoundGain = 1.0f;
     float OutputGain = 2.4f;   // PS5 voice-coil port drive (the PC device is louder at the same PCM); HOS_PULSE_GAIN
-    float MusicSuppress = 0.45f; // onset gate; lower lets rhythmic music/hoofbeats through; HOS_PULSE_MUSIC
+    float MusicSuppress = 1.0f;  // upstream default: hold back sustained background music; HOS_PULSE_MUSIC
     bool DebugStats = false;
     std::atomic<float> Charge{0}, Impact{0}, LowImpact{0}, ImpactL{0}, ImpactR{0};
     std::atomic<bool> Aiming{false}, Rubber{false};
