@@ -927,8 +927,8 @@ struct Daemon {
         if ((!(buttons & 1) || !can_swing) && charge_target == 0) {
             if (charge >= 35 && can_swing) {
                 const float cf = std::clamp(charge / 100.0f, 0.0f, 1.0f);
-                play(Fx::SpinRelease, 1.15f + 0.55f * cf);
-                play(Fx::Finisher, 0.65f + 0.45f * cf);   // low body thump: the charged spin hits harder than a plain swing
+                play(Fx::SpinRelease, 1.25f + 0.65f * cf);
+                play(Fx::Finisher, 0.85f + 0.5f * cf);    // low body thump: the charged spin hits harder than a plain swing
                 flash(140, 200, 255, 300);
                 quad.pulse(now, 8, 8, 45, 150);
                 quad.pulse(now, 8, 0, 60, 110); quad.pulse(now, 0, 8, 60, 110, 120);
@@ -958,12 +958,15 @@ struct Daemon {
             const bool grounded = !in_air && fabsf(s.vy) < 0.75f && !under && !ride && !swim && !climb && !crawl && !cliff;
             if (grounded && speed > 0.45f && !paused && !busy && !hands_busy) {
                 double before = iron_ph;
-                iron_ph += (1.4f + speed * 0.55f) * dt;
+                iron_ph += (1.3f + speed * 0.42f) * dt;   // walk ~2.2/s, run ~3.5/s: distinct clicks, not a blur
                 if (floor(iron_ph) != floor(before)) {
                     bool left_foot = ((long)floor(iron_ph) & 1) == 0;
                     float pan = left_foot ? -0.5f : 0.5f;
                     if (iron) play(Fx::Footstep, 1.0f, 1, pan);
-                    else play(Fx::Footstep, std::clamp(0.12f + speed * 0.02f, 0.14f, 0.22f), 1, pan);
+                    else {
+                        float st = std::clamp(0.10f + speed * 0.04f, 0.12f, 0.34f);   // walk ~0.19, run ~0.32
+                        play(Fx::Footstep, st, 1, pan);
+                    }
                 }
             }
         }
