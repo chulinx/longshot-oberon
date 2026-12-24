@@ -355,6 +355,26 @@ static Raw raw_machine(int start, int end, int ampA, int ampB, int freq, int per
     return r;
 }
 static bool raw_equal(const Raw &a, const Raw &b) { return memcmp(a.b, b.b, 11) == 0; }
+static Raw raw_scale(const Raw &e, float k) {   /* Effects.Scale: per-trigger strength from tuning */
+    if (fabsf(k - 1.0f) < 0.01f || (e.b[0] != 0x21 && e.b[0] != 0x22 && e.b[0] != 0x25)) return e;
+    if (k < 0.05f) return raw_off();
+    Raw s = e;
+    auto F = [&](int strength, float kk) { return std::clamp((int)lroundf(strength * kk), 1, 8); };
+    switch (s.b[0]) {
+    case 0x21: {
+        uint32_t zones = (uint32_t)s.b[1] | ((uint32_t)s.b[2] << 8);
+        uint32_t force = (uint32_t)s.b[3] | ((uint32_t)s.b[4] << 8) | ((uint32_t)s.b[5] << 16) | ((uint32_t)s.b[6] << 24);
+        uint32_t scaled = 0;
+        for (int i = 0; i < 10; i++)
+            if (zones >> i & 1) scaled |= (uint32_t)(F((int)((force >> (3 * i)) & 7) + 1, k) - 1) << (3 * i);
+        s.b[3] = (uint8_t)scaled, s.b[4] = (uint8_t)(scaled >> 8), s.b[5] = (uint8_t)(scaled >> 16), s.b[6] = (uint8_t)(scaled >> 24);
+        break;
+    }
+    case 0x25: s.b[3] = (uint8_t)(F(s.b[3] + 1, k) - 1); break;
+    case 0x22: s.b[3] = (uint8_t)((F((s.b[3] & 7) + 1, k) - 1) | (F(((s.b[3] >> 3) & 7) + 1, k) - 1) << 3); break;
+    }
+    return s;
+}
 
 static uint32_t raw_zones(const Raw &r) { return (uint32_t)r.b[1] | ((uint32_t)r.b[2] << 8); }
 static void put_mode(uint8_t *p, int trigger, const Raw &e) {
@@ -391,14 +411,15 @@ static void put_mode(uint8_t *p, int trigger, const Raw &e) {
         d[0] = (uint8_t)s, d[1] = (uint8_t)std::clamp(amp, 1, 8), d[2] = e.b[9] ? e.b[9] : 30;
         break;
     }
-    case 0x22: {   // bow: two points (start strength, end snap) -> multi-position feedback approximation
-        mode = 4;
+    case 0x22: {   // bow: start..end (strength -> snap) is PS5's mode 5 slope
+        mode = 5;
         uint32_t z = raw_zones(e);
         int s = 0, en = 9;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
         for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
         int fs = (e.b[3] & 7) + 1, fe = ((e.b[3] >> 3) & 7) + 1;
-        for (int i = s; i <= en; i++) d[i] = (uint8_t)std::clamp(i == en ? fe : fs, 1, 8);
+        d[0] = (uint8_t)std::clamp(s, 0, 8), d[1] = (uint8_t)std::clamp(std::max(en, s + 1), 1, 8);
+        d[2] = (uint8_t)std::clamp(fs, 1, 8), d[3] = (uint8_t)std::clamp(fe, 1, 8);
         break;
     }
     case 0x23: {   // galloping: approximate with a vibration at the given frequency
@@ -524,6 +545,9 @@ struct Daemon {
     int last_l2 = 0, last_r2 = 0;
     int64_t fuse_until = 0;
     int wall_side = 1;
+    int64_t last_tick_ms = 0, air_min_at = 0, jolt_until = 0, r_tick_until = 0, l_kick_until = 0;
+    float min_vy = 0;
+    double iron_ph = 0;
     Quad quad;
     std::string last_error;
     bool logged_ok = false;
@@ -560,6 +584,8 @@ struct Daemon {
             hos_log("pulse: running (main %#llx, pad handle %d, user %d)", (unsigned long long)kMain, (int)handle, (int)user);
         }
         const int64_t now = ms_now();
+        const float dt = last_tick_ms ? std::clamp((now - last_tick_ms) / 1000.0f, 0.005f, 0.2f) : 0.016f;
+        last_tick_ms = now;
         struct { uint32_t held; float l2, r2; } p{};
         {
             // scePadRead returns the count of 120-byte samples written (up to the capacity passed)
@@ -755,27 +781,26 @@ struct Daemon {
         set_loop(Loop::Sink, 0); set_loop(Loop::Swarm, 0); set_loop(Loop::Flap, 0); set_loop(Loop::Ghost, 0);
         set_loop(Loop::Drag, 0); set_loop(Loop::Fuse, now < fuse_until ? 1.0f : 0);
 
-        // ---------- triggers (Actions.cs) ----------
-        Raw r = raw_off(), l = raw_off();
-        bool free = false;
-        if (swim && !under) { r = l = speed > 3.5f ? raw_vibration(0, 3, 25) : raw_feedback(0, 2); }
-        if (under) r = l = raw_feedback(0, std::clamp(3 + (int)(5 * 0.9f), 3, 8));
-        if (climb) { r = l = raw_feedback(0, 5); }
-        if (cliff) r = l = raw_feedback(0, 7);
-        if (push) r = l = raw_feedback(0, 8);
-        if (lift) r = l = raw_feedback(0, 6);
-        if (crawl) r = l = raw_feedback(0, 3);
-        if (slide) r = l = raw_vibration(0, 4, 40);
-        if (falling) r = l = raw_vibration(0, std::clamp(1 + (int)((-s.vy - 4.0f) / 3.0f), 1, 6), 50);
-        if (hook) r = raw_feedback(1, 3);
-        if (fishing) r = raw_feedback(2, 4);
-        if (has("InterruptCombust")) r = l = raw_vibration(0, 5, 90);
-        if (has_any({"InterruptFrozen", "FrozenInIce", "FeelCold"})) r = l = raw_feedback(0, 8);
-        if (has_any({"InterruptShock", "InterruptParalyze", "InterruptSleepParalysis"})) r = l = raw_vibration(0, 8, 120);
-        if (has("InterruptEaten")) { int p = 3 + (int)(5 * (0.5 + 0.5 * sin(now / 1000.0 * 2 * 3.14159 * 1.2))); r = raw_feedback(0, p); l = raw_feedback(0, 11 - p); }
-        if (music || talk || has("Sleep") || in_event) free = true;
-        if (grabbed) { r = l = raw_feedback(0, 8); free = false; }
-        if (iron && !free) { r = raw_slope(1, 8, 5, 8); l = raw_slope(1, 8, 5, 8); }
+        // ---------- movement triggers (Actions.cs; overrides the default hand feel below) ----------
+        Raw mr = raw_off(), ml = raw_off();
+        bool move_r = false, move_l = false;
+        auto set_move = [&](const Raw &x) { mr = x; ml = x; move_r = move_l = true; };
+        if (swim && !under) set_move(speed > 3.5f ? raw_vibration(0, 3, 25) : raw_feedback(0, 2));
+        if (under) set_move(raw_feedback(0, std::clamp(3 + (int)(5 * 0.9f), 3, 8)));
+        if (climb) set_move(raw_feedback(0, 5));
+        if (cliff) set_move(raw_feedback(0, 7));
+        if (push) set_move(raw_feedback(0, 8));
+        if (lift) set_move(raw_feedback(0, 6));
+        if (crawl) set_move(raw_feedback(0, 3));
+        if (slide) set_move(raw_vibration(0, 4, 40));
+        if (falling) set_move(raw_vibration(0, std::clamp(1 + (int)((-s.vy - 4.0f) / 3.0f), 1, 6), 50));
+        if (hook) { mr = raw_feedback(1, 3); move_r = true; }
+        if (fishing) { mr = raw_feedback(2, 4); move_r = true; }
+        if (has("InterruptCombust")) set_move(raw_vibration(0, 5, 90));
+        if (has_any({"InterruptFrozen", "FrozenInIce", "FeelCold"})) set_move(raw_feedback(0, 8));
+        if (has_any({"InterruptShock", "InterruptParalyze", "InterruptSleepParalysis"})) set_move(raw_vibration(0, 8, 120));
+        if (has("InterruptEaten")) { int p = 3 + (int)(5 * (0.5 + 0.5 * sin(now / 1000.0 * 2 * 3.14159 * 1.2))); mr = raw_feedback(0, p); ml = raw_feedback(0, 11 - p); move_r = move_l = true; }
+        if (grabbed) set_move(raw_feedback(0, 8));
 
         // ---------- aiming / bow / spin / swings ----------
         const bool at_aim = fabsf(s.fov - 40.0f) < 0.6f;
@@ -788,9 +813,6 @@ struct Daemon {
         h.LowBoost = iron ? 1.45f : 1.0f;
         h.Pull = aiming ? pull : -1.0f;
         if (aiming && ammo > 0) {
-            int pos = std::clamp((int)(pull * 5.0f), 0, 4);
-            Raw bow = raw_bow(pos + 2, std::clamp(pos + 3, 3, 8), 5, 8);
-            r = bow;   // R2 resists as the string is drawn
             if (pull >= 0.95f && !full_draw) { play(Fx::Detent); quad.pulse(now, 0, 3, 250, 20); full_draw = true; }
             if (pull < 0.85f) full_draw = false;
         } else full_draw = false;
@@ -834,10 +856,70 @@ struct Daemon {
         h.Charge = charge / 100.0f;
         if (charge >= 100 && !full_charge) { play(Fx::Detent); quad.pulse(now, 3, 3, 250, 25); flash(140, 200, 255, 120); full_charge = true; }
         if (charge < 100) full_charge = false;
-        if (aiming) { r = raw_feedback((int)(pull * 5), 2 + (int)(4 * pull)); l = r; }
-        if (free && !grabbed) { r = raw_off(); l = raw_off(); }
-        quad.apply(now, r, l);
-        send_triggers(r, l);
+
+        // landing by fall speed and iron-boot steps (Daemon.cs)
+        if (s.vy < -1.0f) { if (s.vy < min_vy) min_vy = s.vy; air_min_at = now; }
+        else if (min_vy < -5.0f && fabsf(s.vy) < 0.5f) {
+            float st = std::clamp((-min_vy - 4.0f) / 12.0f, 0.2f, 1.2f);
+            play(Fx::Land, st * (iron ? 1.4f : 1.0f));
+            if (st > 0.5f) jolt_until = std::max(jolt_until, now + 90);
+            min_vy = 0;
+        } else if (now - air_min_at > 1500) min_vy = 0;
+        if (iron && fabsf(s.vy) < 0.5f && !under && !ride && speed > 0.4f && !paused) {
+            double before = iron_ph;
+            iron_ph += speed * 0.75 * dt;
+            if (floor(iron_ph) != floor(before)) {
+                bool left_foot = ((long)floor(iron_ph) & 1) == 0;
+                play(Fx::Footstep, 1, 1, left_foot ? -0.55f : 0.55f);
+                quad.pulse(now, left_foot ? 3 : 1, left_foot ? 1 : 3, 35, 70);
+            }
+        }
+
+        // ---------- triggers (Daemon.cs full hand feel + Actions.cs movement overrides) ----------
+        {
+            const bool low = life > 0 && life * 4 <= max_life;
+            const int heavy = iron ? 1 : hover ? -2 : 0;
+            Raw tr = raw_off(), tl = raw_off();
+            if (now < dead_until) { tr = tl = raw_off(); }
+            else if (paused) {
+                tr = tl = raw_weapon(3, 5, 3);
+                quad.apply(now, tr, tl);
+            } else {
+                if (aiming && ammo > 0) tr = child ? raw_bow(0, 6, std::clamp(7 + heavy, 1, 8), 8) : raw_bow(0, 7, 8, 8);
+                else if (aiming && dry_clicked) tr = raw_feedback(2, 8);
+                else if (aiming) tr = raw_feedback(1, 2);
+                else tr = raw_weapon(2, 4, std::clamp(8 + heavy, 1, 8));
+                if (shield.find("Mirror") != std::string::npos || shield.find("Hylian") != std::string::npos)
+                    tl = raw_feedback(0, std::clamp(8 + heavy, 1, 8));
+                else if (shield.find("Deku") != std::string::npos)
+                    tl = raw_slope(0, 9, std::clamp(6 + heavy, 1, 8), 8);
+                else
+                    tl = raw_feedback(1, std::clamp(5 + heavy, 1, 8));
+                if (move_r) tr = mr;
+                if (move_l) tl = ml;
+                if (charge > 0) {
+                    float cf = charge / 100.0f;
+                    tr = tl = raw_vibration(0, 2 + (int)(6 * cf), 30 + (int)(60 * cf));
+                }
+                if (ride) tr = tl = raw_feedback(1, 4);
+                if (low && now >= next_beat) {
+                    play(Fx::Heartbeat, critical ? 1.1f : 0.8f);
+                    if (!busy) {
+                        quad.pulse(now, critical ? 8 : 5, critical ? 8 : 5, 30, 75, 0, false, true);
+                        quad.pulse(now, critical ? 5 : 3, critical ? 5 : 3, 30, 65, 170, false, true);
+                    }
+                    next_beat = now + (critical ? 650 : 1000);
+                }
+                if (busy) tr = tl = raw_off();
+                tr = raw_scale(tr, 1.0f);     // triggers.R2
+                tl = raw_scale(tl, 0.75f);    // triggers.L2
+                quad.apply(now, tr, tl);
+                if (now < r_tick_until) tr = raw_vibration(3, 6, 60);
+                if (now < l_kick_until) tl = raw_vibration(0, 8, 35);
+                if (now < jolt_until) tr = tl = raw_vibration(0, 8, 45);
+            }
+            send_triggers(tr, tl);
+        }
 
         // ---------- life / rupees / magic / items ----------
         if (last_life >= 0 && life < last_life) {
@@ -902,12 +984,6 @@ struct Daemon {
         }
         last_hour = hour;
 
-        // damage from combat: low health heartbeat through triggers
-        if (critical && now >= next_beat && !paused) {
-            play(Fx::Heartbeat, 1.1f);
-            quad.pulse(now, 6, 6, 30, 70, 0, false, true);
-            next_beat = now + 900;
-        }
         // menu ticks
         if (paused != was_paused) { play(paused ? Fx::MenuOpen : Fx::MenuClose); quad.pulse(now, 2, 2, 60, 50); }
         was_paused = paused;
@@ -965,6 +1041,10 @@ static void *haptic_thread(void *) {
     int port = -1;
     int16_t buf[512 * 2];
     int64_t next_try = 0;
+    const char *se = getenv("HOS_PULSE_STATS");
+    const bool stats = se && *se && strcmp(se, "0") != 0;
+    int64_t next_stats = ms_now() + 2000;
+    float peak = 0; double sumsq = 0; long nsmp = 0;
     while (g_running) {
         if (port < 0) {
             if (ms_now() < next_try) { hos_sleep_ns(50000000); continue; }
@@ -977,11 +1057,22 @@ static void *haptic_thread(void *) {
                 continue;
             }
             const int rc = scePadSetVibrationMode(handle, 1);   // 1 = advanced haptics (2 = legacy compatible)
-            hos_log("pulse: haptic port %d open (user %d, 48 kHz stereo s16), vibration mode 1 -> %d", port, (int)user, rc);
+            hos_log("pulse: haptic port %d open (user %d, 48 kHz stereo s16), vibration mode 1 -> %d, gain %.2f", port, (int)user, rc, hx().OutputGain);
             hx().Reset();
         }
         hx().Render(buf, 512);
+        if (stats) {
+            for (int i = 0; i < 512 * 2; i++) {
+                float v = buf[i] * (1.0f / 32768.0f), a = fabsf(v);
+                if (a > peak) peak = a;
+                sumsq += (double)v * v; nsmp++;
+            }
+        }
         const int rc = sceAudioOutOutput(port, buf);
+        if (stats && ms_now() >= next_stats) {
+            hos_log("pulse: haptics over the last blocks: peak %.2f rms %.3f (output gain %.2f)", peak, (float)sqrt(sumsq / (nsmp ? nsmp : 1)), hx().OutputGain);
+            peak = 0; sumsq = 0; nsmp = 0; next_stats = ms_now() + 3000;
+        }
         if (rc < 0) {
             hos_log("pulse: sceAudioOutOutput failed 0x%08x", (unsigned)rc);
             sceAudioOutClose(port);
@@ -1010,6 +1101,14 @@ void pulse_start(void) {
     if (__atomic_exchange_n(&g_started, 1, __ATOMIC_ACQ_REL)) return;
     const char *e = getenv("HOS_PULSE");
     if (e && (!strcmp(e, "0") || !strcmp(e, "off"))) { hos_log("pulse: off (HOS_PULSE=0)"); return; }
+    {
+        const char *ge = getenv("HOS_PULSE_GAIN");
+        if (ge && *ge) {
+            float g = (float)atof(ge);
+            if (g > 0.1f && g < 8.0f) hx().OutputGain = g;
+        }
+        hos_log("pulse: haptic output gain %.2f (HOS_PULSE_GAIN)", hx().OutputGain);
+    }
     g_running = 1;
     pthread_create(&g_hap_thread, nullptr, haptic_thread, nullptr);
     pthread_create(&g_tick_thread, nullptr, tick_thread, nullptr);

@@ -109,6 +109,7 @@ class Haptics {
 public:
     static constexpr int Rate = 48000;
     float Gain = 1.0f, SoundGain = 1.0f, MusicSuppress = 1.0f;
+    float OutputGain = 2.4f;   // PS5 voice-coil port drive (the PC device is louder at the same PCM); HOS_PULSE_GAIN
     std::atomic<float> Charge{0}, Impact{0}, LowImpact{0}, ImpactL{0}, ImpactR{0};
     std::atomic<bool> Aiming{false}, Rubber{false};
     float LowBoost = 1.0f;

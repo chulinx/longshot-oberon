@@ -268,8 +268,8 @@ void Haptics::Render(int16_t *stereo, int frames) {
             l += vl; r += vr;
             if (done) { delete _voices[v]; _voices.erase(_voices.begin() + v); }
         }
-        l = std::tanh(l * Gain) * 0.8f;
-        r = std::tanh(r * Gain) * 0.8f;
+        l = std::tanh(l * Gain * OutputGain) * 0.8f;
+        r = std::tanh(r * Gain * OutputGain) * 0.8f;
         if (!(l == l)) l = 0;
         if (!(r == r)) r = 0;
         _peakIn = std::max(_peakIn, std::max(std::fabs(inL), std::fabs(inR)));
