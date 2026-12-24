@@ -7,6 +7,8 @@
 #include <chrono>
 #include <algorithm>
 
+extern "C" void hos_log(const char *fmt, ...);
+
 namespace pulse {
 
 static const char *const kFxNames[] = {
@@ -184,6 +186,7 @@ void Haptics::Play(Fx fx, float strength, int n, float pan) {
     v->G = g;
     std::lock_guard<std::mutex> lk(_q_lock);
     _pending.push_back(v);
+    if ((int)fx >= 0 && (int)fx < kFxCount) _played[(int)fx]++;
 }
 void Haptics::Duck(int ms) { _duckUntil = std::max(_duckUntil, nowMs() + ms); }
 void Haptics::Hush(int ms) { _hushUntil = std::max(_hushUntil, nowMs() + ms); }
@@ -238,6 +241,7 @@ void Haptics::Render(int16_t *stereo, int frames) {
         float bright = Math.Clamp(_l.HighF.Value / (_l.MidF.Value + _l.HighF.Value + 1e-6f), 0.0f, 1.0f);
         float l = SoundSide(_l, inL, bright, false) * _duckLvl;
         float r = SoundSide(_r2, inR, bright, true) * _duckLvl;
+        const float sl_l = l, sl_r = r;
 
         // bow draw: creaking string under the right hand, tension builds while aiming
         float pull = Pull.load(std::memory_order_relaxed);
@@ -268,6 +272,18 @@ void Haptics::Render(int16_t *stereo, int frames) {
             l += vl; r += vr;
             if (done) { delete _voices[v]; _voices.erase(_voices.begin() + v); }
         }
+        if (DebugStats) {
+            float a = std::max(std::fabs(inL), std::fabs(inR));
+            if (a > _stInPeak) _stInPeak = a;
+            _stInSq += (double)inL * inL + (double)inR * inR;
+            a = std::max(std::fabs(sl_l), std::fabs(sl_r));
+            if (a > _stSndPeak) _stSndPeak = a;
+            _stSndSq += (double)sl_l * sl_l + (double)sl_r * sl_r;
+            a = std::max(std::fabs(l), std::fabs(r));
+            if (a > _stMixPeak) _stMixPeak = a;
+            _stMixSq += (double)l * l + (double)r * r;
+            _stN += 2;
+        }
         l = std::tanh(l * Gain * OutputGain) * 0.8f;
         r = std::tanh(r * Gain * OutputGain) * 0.8f;
         if (!(l == l)) l = 0;
@@ -277,6 +293,24 @@ void Haptics::Render(int16_t *stereo, int frames) {
         int32_t il = (int32_t)(l * 32767.0f), ir = (int32_t)(r * 32767.0f);
         stereo[i * 2] = (int16_t)std::clamp(il, -32768, 32767);
         stereo[i * 2 + 1] = (int16_t)std::clamp(ir, -32768, 32767);
+    }
+    if (DebugStats && _stN >= 288000) {   // every 3 s (2 channels per frame)
+        char fxbuf[360]; int off = 0; fxbuf[0] = 0;
+        {
+            std::lock_guard<std::mutex> qlk(_q_lock);
+            for (int i = 0; i < kFxCount && off < (int)sizeof fxbuf - 40; i++) {
+                uint32_t c = _played[i];
+                if (!c) continue;
+                int n = std::snprintf(fxbuf + off, sizeof fxbuf - (size_t)off, "%s=%u ", kFxNames[i], c);
+                if (n > 0) off += n;
+                _played[i] = 0;
+            }
+        }
+        float in_pk = _stInPeak, snd_pk = _stSndPeak, mix_pk = _stMixPeak;
+        float in_rms = (float)std::sqrt(_stInSq / (double)_stN), snd_rms = (float)std::sqrt(_stSndSq / (double)_stN), mix_rms = (float)std::sqrt(_stMixSq / (double)_stN);
+        hos_log("pulse: 3s in %.3f/%.3f snd %.3f/%.3f mix %.3f/%.3f music %.2f | fx %s",
+                in_pk, in_rms, snd_pk, snd_rms, mix_pk, mix_rms, MusicSuppress, fxbuf[0] ? fxbuf : "-");
+        _stN = 0; _stInPeak = _stSndPeak = _stMixPeak = 0; _stInSq = _stSndSq = _stMixSq = 0;
     }
 }
 

@@ -45,6 +45,8 @@ int scePadSetLightBar(int32_t handle, const void *color);
 
 namespace pulse {
 
+static bool g_stats = false;
+
 static int64_t ms_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -411,15 +413,15 @@ static void put_mode(uint8_t *p, int trigger, const Raw &e) {
         d[0] = (uint8_t)s, d[1] = (uint8_t)std::clamp(amp, 1, 8), d[2] = e.b[9] ? e.b[9] : 30;
         break;
     }
-    case 0x22: {   // bow: start..end (strength -> snap) is PS5's mode 5 slope
-        mode = 5;
+    case 0x22: {   // bow: start..end with a stronger snap at the end; PS5 mode 4 zones
+        mode = 4;
         uint32_t z = raw_zones(e);
         int s = 0, en = 9;
         for (int i = 0; i < 10; i++) if (z >> i & 1) { s = i; break; }
         for (int i = 9; i >= 0; i--) if (z >> i & 1) { en = i; break; }
         int fs = (e.b[3] & 7) + 1, fe = ((e.b[3] >> 3) & 7) + 1;
-        d[0] = (uint8_t)std::clamp(s, 0, 8), d[1] = (uint8_t)std::clamp(std::max(en, s + 1), 1, 8);
-        d[2] = (uint8_t)std::clamp(fs, 1, 8), d[3] = (uint8_t)std::clamp(fe, 1, 8);
+        for (int i = std::clamp(s, 0, 9); i <= std::clamp(en, s, 9); i++)
+            d[i] = (uint8_t)std::clamp(i == en ? fe : fs, 1, 8);
         break;
     }
     case 0x23: {   // galloping: approximate with a vibration at the given frequency
@@ -488,11 +490,39 @@ static bool g_trig_sent = false;
 static uint8_t g_light_last[3] = {255, 255, 255};
 static bool g_light_sent = false;
 
+static void raw_desc(const Raw &e, char *o, size_t cap) {
+    uint32_t z = raw_zones(e);
+    if (e.b[0] == 0x21) {
+        uint32_t force = (uint32_t)e.b[3] | ((uint32_t)e.b[4] << 8) | ((uint32_t)e.b[5] << 16) | ((uint32_t)e.b[6] << 24);
+        int mn = 99, mx = 0;
+        for (int i = 0; i < 10; i++) if (z >> i & 1) {
+            int st = (int)((force >> (3 * i)) & 7) + 1;
+            if (st < mn) mn = st;
+            if (st > mx) mx = st;
+        }
+        std::snprintf(o, cap, "fb(z%03x %d..%d)", z, mn == 99 ? 0 : mn, mx);
+    } else if (e.b[0] == 0x25) std::snprintf(o, cap, "weapon(z%03x st%d)", z, e.b[3] + 1);
+    else if (e.b[0] == 0x26) std::snprintf(o, cap, "vib(z%03x f%d)", z, e.b[9]);
+    else if (e.b[0] == 0x22) std::snprintf(o, cap, "bow(z%03x)", z);
+    else if (e.b[0] == 0x05) std::snprintf(o, cap, "off");
+    else std::snprintf(o, cap, "0x%02x", e.b[0]);
+}
+
 static void send_triggers(const Raw &r, const Raw &l) {
     if (g_handle < 0) return;
     static Raw lastR, lastL; static bool have = false;
     if (have && raw_equal(lastR, r) && raw_equal(lastL, l)) return;
     lastR = r, lastL = l, have = true;
+    if (g_stats) {
+        static int64_t last_log = 0;
+        const int64_t now = ms_now();
+        if (now - last_log >= 250) {
+            char dr[40], dl[40];
+            raw_desc(r, dr, sizeof dr), raw_desc(l, dl, sizeof dl);
+            hos_log("pulse: triggers R2=%s L2=%s", dr, dl);
+            last_log = now;
+        }
+    }
     uint8_t p[120];
     put_mode(p, 0, l);   // PS5 trigger 0 = L2
     uint8_t p2[120];
@@ -523,6 +553,19 @@ static void send_light(float r, float g, float b) {
 // ---------------------------------------------------------------------------------------------------------------
 // game state -> haptics / triggers / lights (condensed port of Daemon.cs + Actions.cs)
 static const uint32_t H(const char *s) { return hash32(s); }
+
+static int material_of(const std::string &map) {
+    auto has = [&](const char *s) { return map.find(s) != std::string::npos; };
+    if (has("WaterTemple") || has("Zora") || has("Lake") || has("JabuJabu")) return (int)Mat::Water;
+    if (has("Ice") || has("Frozen")) return (int)Mat::Ice;
+    if (has("FireTemple") || has("Crater") || has("Dodongo") || has("Volvagia")) return (int)Mat::Stone;
+    if (has("Forest") || has("Kokiri") || has("LostWood") || has("Mido")) return (int)Mat::Grass;
+    if (has("SpiritTemple") || has("Wasteland") || has("Desert") || has("Haunted")) return (int)Mat::Sand;
+    if (has("ShadowTemple") || has("Graveyard") || has("Well")) return (int)Mat::Stone;
+    if (has("Ganon") || has("FinalBattle")) return (int)Mat::Metal;
+    if (has("Market") || has("Castle") || has("TempleOfTime")) return (int)Mat::Stone;
+    return (int)Mat::Grass;
+}
 
 struct Daemon {
     GameData gd;
@@ -806,8 +849,11 @@ struct Daemon {
         const bool at_aim = fabsf(s.fov - 40.0f) < 0.6f;
         aim_since = at_aim ? (aim_since < 0 ? now : aim_since) : -1;
         const bool aiming = aim_since >= 0 && now - aim_since >= 120 && !busy;
+        const bool prev_aiming = was_aiming;
         if (was_aiming && !aiming) aim_end = now;
         was_aiming = aiming;
+        if (g_stats && aiming != prev_aiming)
+            hos_log("pulse: aiming %s (child=%d ammo=%d fov=%.1f)", aiming ? "start" : "end", (int)child, ammo, s.fov);
         h.Aiming = aiming && ammo > 0;
         h.Rubber = child;
         h.LowBoost = iron ? 1.45f : 1.0f;
@@ -865,14 +911,23 @@ struct Daemon {
             if (st > 0.5f) jolt_until = std::max(jolt_until, now + 90);
             min_vy = 0;
         } else if (now - air_min_at > 1500) min_vy = 0;
-        if (iron && fabsf(s.vy) < 0.5f && !under && !ride && speed > 0.4f && !paused) {
-            double before = iron_ph;
-            iron_ph += speed * 0.75 * dt;
-            if (floor(iron_ph) != floor(before)) {
-                bool left_foot = ((long)floor(iron_ph) & 1) == 0;
-                play(Fx::Footstep, 1, 1, left_foot ? -0.55f : 0.55f);
-                quad.pulse(now, left_foot ? 3 : 1, left_foot ? 1 : 3, 35, 70);
-            }
+        {
+            const bool grounded = fabsf(s.vy) < 0.5f && !under && !ride && !swim && !climb && !crawl && !cliff;
+            if (grounded && speed > 0.45f && !paused && !busy && !hands_busy) {
+                double before = iron_ph;
+                iron_ph += speed * 0.75 * dt;
+                if (floor(iron_ph) != floor(before)) {
+                    bool left_foot = ((long)floor(iron_ph) & 1) == 0;
+                    if (iron) {
+                        play(Fx::Footstep, 1.0f, 1, left_foot ? -0.55f : 0.55f);
+                        quad.pulse(now, left_foot ? 3 : 1, left_foot ? 1 : 3, 35, 70);
+                    } else {
+                        float st = std::clamp(0.34f + speed * 0.045f, 0.36f, 0.62f);
+                        play(Fx::Footstep, st, 1, left_foot ? -0.5f : 0.5f);
+                        if (speed > 2.5f) quad.pulse(now, left_foot ? 1 : 0, left_foot ? 0 : 1, 55, 40);
+                    }
+                }
+            } else if (!grounded) iron_ph = 0;
         }
 
         // ---------- triggers (Daemon.cs full hand feel + Actions.cs movement overrides) ----------
@@ -997,7 +1052,7 @@ struct Daemon {
         // audio layer gains
         h.SoundGain = 1.0f * (talk || in_event ? 0.3f : 1.0f) * (critical ? 0.6f : 1.0f);
         h.Gain = 1.0f;
-        set_body(child ? 1.15f : 0.92f, child ? 0.88f : 1.08f, (int)Mat::Default);
+        set_body(child ? 1.15f : 0.92f, child ? 0.88f : 1.08f, material_of(map));
 
         // ---------- lightbar ----------
         float lr = 0, lg = 0, lb = 0; bool have_light = false;
@@ -1107,7 +1162,15 @@ void pulse_start(void) {
             float g = (float)atof(ge);
             if (g > 0.1f && g < 8.0f) hx().OutputGain = g;
         }
-        hos_log("pulse: haptic output gain %.2f (HOS_PULSE_GAIN)", hx().OutputGain);
+        const char *me = getenv("HOS_PULSE_MUSIC");
+        if (me && *me) {
+            float m = (float)atof(me);
+            if (m >= 0.0f && m <= 2.0f) hx().MusicSuppress = m;
+        }
+        const char *se = getenv("HOS_PULSE_STATS");
+        g_stats = se && *se && strcmp(se, "0") != 0;
+        hx().DebugStats = g_stats;
+        hos_log("pulse: haptic output gain %.2f, music suppress %.2f, stats %d", hx().OutputGain, hx().MusicSuppress, (int)g_stats);
     }
     g_running = 1;
     pthread_create(&g_hap_thread, nullptr, haptic_thread, nullptr);

@@ -27,6 +27,7 @@ enum class Loop : int {
 };
 enum class Mat { Default, Grass, Stone, Wood, Sand, Water, Ice, Flesh, Metal };
 constexpr int kLoopCount = (int)Loop::Count;
+constexpr int kFxCount = (int)Fx::Count;
 
 struct Random {
     uint64_t s;
@@ -108,8 +109,10 @@ struct Grain { double t0, f; float amp, pan; double len; };
 class Haptics {
 public:
     static constexpr int Rate = 48000;
-    float Gain = 1.0f, SoundGain = 1.0f, MusicSuppress = 1.0f;
+    float Gain = 1.0f, SoundGain = 1.0f;
     float OutputGain = 2.4f;   // PS5 voice-coil port drive (the PC device is louder at the same PCM); HOS_PULSE_GAIN
+    float MusicSuppress = 0.45f; // onset gate; lower lets rhythmic music/hoofbeats through; HOS_PULSE_MUSIC
+    bool DebugStats = false;
     std::atomic<float> Charge{0}, Impact{0}, LowImpact{0}, ImpactL{0}, ImpactR{0};
     std::atomic<bool> Aiming{false}, Rubber{false};
     float LowBoost = 1.0f;
@@ -182,6 +185,10 @@ private:
     float _peakIn = 0, _peakOut = 0;
     double _hoofPhaseStore = 0, _swimPhaseStore = 0;
     uint32_t _seed = 0;
+    uint32_t _played[kFxCount] = {};
+    long _stN = 0;
+    float _stInPeak = 0, _stSndPeak = 0, _stMixPeak = 0;
+    double _stInSq = 0, _stSndSq = 0, _stMixSq = 0;
     float N() { return (float)(_rng.NextDouble() * 2 - 1); }
     double Exp(double rate) { return -Math.Log(1 - _rng.NextDouble()) / Math.Max(rate, 0.01); }
     static float Hann(double t, double len) { return t < 0 || t > len ? 0 : (float)(0.5 - 0.5 * Math.Cos(2 * Math.PI * t / len)); }
