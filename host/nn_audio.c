@@ -38,6 +38,7 @@
 #include "audio_output_devices.h"
 #include "audio_source.h"   /* (longshot) the sounds' routes for the controller speaker */
 #include "pad_speaker.h"    /* (PS5 port) the DualSense speaker on the console audio port */
+#include "dualsense/pulse.h"  /* (longshot) Pulse of Time: DualSense haptics, adaptive triggers, lightbar */
 #ifndef LONGSHOT_ENV_H   /* (env_on: the switches' one rule) */
 #include "../gpu/vk/compat/longshot_env.h"
 #endif
@@ -1603,6 +1604,7 @@ static DWORD WINAPI renderer_main(void *p) {
     (void)p;
     hos_thread_boost(2);
     output_open();
+    pulse_start();   /* (longshot) Pulse of Time: haptics, adaptive triggers, lightbar */
     int64_t period = 5000000, next = hos_now_ns() + period;   /* one audio frame: 240 samples at 48 kHz */
     static int16_t pcm[FRAME * OUT_MAX_CH];
     float gain = 1.0f, gain_want = 1.0f;
@@ -1627,6 +1629,7 @@ static DWORD WINAPI renderer_main(void *p) {
             int rx_option(int id, int otherwise);
             audio_mono(pcm, FRAME, out_channels, rx_option(HOS_OPT_AUDIO_OUTPUT, 0) == 3);
         }
+        pulse_audio_capture(pcm, FRAME, out_channels);   /* (longshot) the game's mix feeds the haptic sound layer */
         output_frame(pcm);
         elapsed_frames++;
         if (renderer_event) hos_system_event_signal(renderer_event);

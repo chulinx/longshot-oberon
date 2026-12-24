@@ -207,9 +207,13 @@ def jobs_for(rt64, gen_dir):
         [os.path.join(POSIX, f) for f in ("win32_posix.c", "display_sdl.c", "linux_stubs.c")] + \
         [os.path.join(PS5, f) for f in sorted(os.listdir(PS5)) if f.endswith(".c")]
     stamp = version.define(ROOT)
-    for s in host:
+    ds_dir = os.path.join(HOST, "dualsense")
+    ds_cpp = [os.path.join(ds_dir, f) for f in sorted(os.listdir(ds_dir)) if f.endswith(".cpp")] if os.path.isdir(ds_dir) else []
+    for s in host + ds_cpp:
         rel = os.path.relpath(s, HOST).replace(os.sep, "_")[:-2]
         fl = host_fl + ([stamp] if os.path.basename(s) == "hos_main.c" else [])
+        if s in ds_cpp:
+            fl = fl + ["-I" + ds_dir, "-std=c++20", "-fexceptions", "-fcxx-exceptions"]
         out.append((s, os.path.join(OUT, "obj", "host_" + rel + ".o"), fl, host_digest))
 
     # libopus (nn::codec's Opus decoder)

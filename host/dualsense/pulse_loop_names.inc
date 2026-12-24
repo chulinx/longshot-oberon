@@ -1,0 +1,1 @@
+#define PULSE_LOOP_LIST(X) X(Swim) X(Underwater) X(Rain) X(FallWind) X(Burn) X(Shock) X(Frozen) X(Squeeze) X(Strain) X(Grind) X(Slide) X(Wind) X(Hooves) X(Note) X(Crawl) X(Fuse) X(Motor) X(Warmth) X(Danger) X(Mist) X(Sink) X(Quake) X(Swarm) X(Flap) X(Rock) X(Ghost) X(Drag)
