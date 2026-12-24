@@ -663,23 +663,11 @@ struct Daemon {
         const int64_t now = ms_now();
         const float dt = last_tick_ms ? std::clamp((now - last_tick_ms) / 1000.0f, 0.005f, 0.2f) : 0.016f;
         last_tick_ms = now;
-        struct { uint32_t held; float l2, r2; } p{};
-        {
-            // scePadRead returns the count of 120-byte samples written (up to the capacity passed)
-            static uint8_t samples[64][120] __attribute__((aligned(8)));
-            int rdn = g_handle >= 0 ? scePadRead(g_handle, samples, 64) : 0;
-            if (rdn > 64) rdn = 64;
-            const uint8_t *smp = nullptr;
-            for (int i = 0; i < rdn; i++) {
-                int32_t connected;
-                memcpy(&connected, samples[i] + 0x4c, 4);
-                if (connected) smp = samples[i];
-            }
-            if (smp) {
-                memcpy(&p.held, smp, 4);
-                p.l2 = smp[8] / 255.0f, p.r2 = smp[9] / 255.0f;
-            }
-        }
+        // platform pad_player keeps the last sample: scePadRead returns 0 when the pad produced no new sample
+        // since the previous tick; reading it raw made held/R2 flicker to zero every other frame.
+        struct pad gp{};
+        pad_player(0, &gp);
+        struct { uint32_t held; float l2, r2; } p{gp.held, gp.l2, gp.r2};
         const float pull = p.r2;
         if (g_stats) {
             static uint32_t last_held = 0;
@@ -940,7 +928,7 @@ struct Daemon {
         }
         int charge_target = 0;
         if ((buttons & 1) && square_down >= 0 && can_swing && now - square_down > 350)
-            charge_target = (int)std::min(1.0f, (now - square_down - 350) / 900.0f);
+            charge_target = (int)std::min(100.0f, (now - square_down - 350) * 100.0f / 900.0f);
         if ((!(buttons & 1) || !can_swing) && charge_target == 0) {
             if (charge >= 35 && can_swing) {
                 play(Fx::SpinRelease); flash(140, 200, 255, 300);
