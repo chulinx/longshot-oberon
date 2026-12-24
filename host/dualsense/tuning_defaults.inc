@@ -6,7 +6,7 @@
     {"fx.Heal", 1.3f},
     {"fx.Heartbeat", 1.25f},
     {"fx.Swing", 1.7f},
-    {"fx.SpinRelease", 1.25f},
+    {"fx.SpinRelease", 1.7f},
     {"fx.ShieldBlock", 1.25f},
     {"fx.LockOn", 1.6f},
     {"fx.Grip", 1.9f},

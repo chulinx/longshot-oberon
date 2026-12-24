@@ -829,18 +829,19 @@ struct Daemon {
         h.LoopSpeed = speed;
         set_loop(Loop::Hooves, ride && speed > 1 ? std::min(1.0f, 0.35f + speed / 14.0f) : 0);
         h.HoofRate = std::clamp(speed / 4.5f, 1.1f, 4.0f);
-        set_loop(Loop::Note, music ? 1.0f : 0);
         set_loop(Loop::Rock, map.find("ShadowTemple") != std::string::npos && map.find("Ship") != std::string::npos ? 0.8f : 0);
         set_loop(Loop::Quake, map.find("Ganon") != std::string::npos && gd.get_bool(H("EscapeFromCrumblingGanonCastle_StartFireTrap_3F"), false) ? 0.55f : 0);
-        // ocarina: each note button pitches the loop
+        // ocarina: each note button pitches the loop while held (Actions.cs); with the ocarina merely out the loop is silent
+        float note_loop = 0.0f;
         if (music) {
-            if (buttons & 16) h.NoteHz = 178;
-            else if (buttons & 32) h.NoteHz = 224;
-            else if (buttons & 1) h.NoteHz = 252;
-            else if (buttons & 8) h.NoteHz = 300;
+            if (buttons & 16) { h.NoteHz = 178; note_loop = 1.0f; }
+            else if (buttons & 32) { h.NoteHz = 224; note_loop = 1.0f; }
+            else if (buttons & 1) { h.NoteHz = 252; note_loop = 1.0f; }
+            else if (buttons & 8) { h.NoteHz = 300; note_loop = 1.0f; }
             else h.NoteHz = 150;
-            if ((buttons & 0x3F) && !(prev_buttons & 0x3F)) play(Fx::NoteOn);
+            if (note_loop > 0.0f && !(prev_buttons & 0x3F)) play(Fx::NoteOn);
         }
+        set_loop(Loop::Note, note_loop);
         h.HoofPan = std::clamp(-(pull - 0.5f) * 0.0f, -1.0f, 1.0f);
 
         // loops age out on their own (Actions.cs keeps them a little after the verb flickers): clear stale when not active
@@ -961,8 +962,8 @@ struct Daemon {
                 if (floor(iron_ph) != floor(before)) {
                     bool left_foot = ((long)floor(iron_ph) & 1) == 0;
                     float pan = left_foot ? -0.5f : 0.5f;
-                    if (iron) play(Fx::Footstep, 0.85f, 1, pan);
-                    else play(Fx::Footstep, std::clamp(0.13f + speed * 0.022f, 0.15f, 0.26f), 1, pan);
+                    if (iron) play(Fx::Footstep, 1.0f, 1, pan);
+                    else play(Fx::Footstep, std::clamp(0.12f + speed * 0.02f, 0.14f, 0.22f), 1, pan);
                 }
             }
         }
