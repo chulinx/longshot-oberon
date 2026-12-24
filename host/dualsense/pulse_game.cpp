@@ -40,6 +40,7 @@ int sceAudioOutClose(int32_t port);
 int scePadSetTriggerEffect(int32_t handle, const void *param);
 int scePadRead(int32_t handle, void *samples, int32_t capacity);
 int scePadSetVibrationMode(int32_t handle, int32_t mode);
+int scePadSetVibration(int32_t handle, const void *vibration);
 int scePadSetLightBar(int32_t handle, const void *color);
 }
 
@@ -54,6 +55,7 @@ static int64_t ms_now(void) {
 }
 static volatile int g_running = 0;
 static volatile int g_started = 0;
+static volatile int g_haptic_open = 0;   /* the VIBRATION audio port is ours: drop the game's legacy scePadSetVibration rumble */
 static pthread_t g_tick_thread, g_hap_thread;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -923,8 +925,13 @@ struct Daemon {
             charge_target = (int)std::min(100.0f, (now - square_down - 350) * 100.0f / 900.0f);
         if ((!(buttons & 1) || !can_swing) && charge_target == 0) {
             if (charge >= 35 && can_swing) {
-                play(Fx::SpinRelease); flash(140, 200, 255, 300);
+                const float cf = std::clamp(charge / 100.0f, 0.0f, 1.0f);
+                play(Fx::SpinRelease, 1.15f + 0.55f * cf);
+                play(Fx::Finisher, 0.65f + 0.45f * cf);   // low body thump: the charged spin hits harder than a plain swing
+                flash(140, 200, 255, 300);
+                quad.pulse(now, 8, 8, 45, 150);
                 quad.pulse(now, 8, 0, 60, 110); quad.pulse(now, 0, 8, 60, 110, 120);
+                if (g_stats) hos_log("pulse: spin release charge=%d strength=%.2f", (int)charge, 1.15f + 0.55f * cf);
             }
             if (!(buttons & 1)) { charge = 0; square_down = -1; }
         } else charge = charge_target;
@@ -954,8 +961,8 @@ struct Daemon {
                 if (floor(iron_ph) != floor(before)) {
                     bool left_foot = ((long)floor(iron_ph) & 1) == 0;
                     float pan = left_foot ? -0.5f : 0.5f;
-                    if (iron) play(Fx::Footstep, 1.0f, 1, pan);
-                    else play(Fx::Footstep, std::clamp(0.27f + speed * 0.03f, 0.29f, 0.46f), 1, pan);
+                    if (iron) play(Fx::Footstep, 0.85f, 1, pan);
+                    else play(Fx::Footstep, std::clamp(0.13f + speed * 0.022f, 0.15f, 0.26f), 1, pan);
                 }
             }
         }
@@ -1144,6 +1151,8 @@ static void *haptic_thread(void *) {
                 continue;
             }
             const int rc = scePadSetVibrationMode(handle, 1);   // 1 = advanced haptics (2 = legacy compatible)
+            { const uint8_t zero[2] = {0, 0}; (void)scePadSetVibration(handle, zero); }
+            g_haptic_open = 1;
             hos_log("pulse: haptic port %d open (user %d, 48 kHz stereo s16), vibration mode 1 -> %d, gain %.2f", port, (int)user, rc, hx().OutputGain);
             hx().Reset();
         }
@@ -1162,6 +1171,7 @@ static void *haptic_thread(void *) {
         }
         if (rc < 0) {
             hos_log("pulse: sceAudioOutOutput failed 0x%08x", (unsigned)rc);
+            g_haptic_open = 0;
             sceAudioOutClose(port);
             port = -1;
             next_try = ms_now() + 2000;
@@ -1218,6 +1228,8 @@ extern "C" void pulse_audio_capture(const int16_t *pcm, int frames, int channels
 }
 extern "C" void pulse_shutdown(void) {
     pulse::g_running = 0;
+    pulse::g_haptic_open = 0;
 }
+extern "C" int pulse_rumble_suppressed(void) { return pulse::g_haptic_open != 0; }
 
 // ---- verb table (Verbs.cs, 282 names) ----

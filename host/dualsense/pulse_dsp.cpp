@@ -261,8 +261,8 @@ void Haptics::Render(int16_t *stereo, int frames) {
         float c0 = Charge.load(std::memory_order_relaxed);
         if (c0 > 0) {
             _chargePhase += (60 + 140 * c0) / Rate;
-            float buzz = (float)std::sin(2 * Math.PI * _chargePhase) * (0.08f + 0.35f * c0) *
-                         (0.75f + 0.25f * (float)std::sin(2 * Math.PI * (8 + 14 * c0) * t)) * chargeGain;
+            float buzz = (float)std::sin(2 * Math.PI * _chargePhase) * (0.16f + 0.58f * c0) *
+                         (0.70f + 0.30f * (float)std::sin(2 * Math.PI * (8 + 14 * c0) * t)) * chargeGain;
             l += buzz; r += buzz;
         }
         if (!loopsIdle) RenderLoops(l, r);

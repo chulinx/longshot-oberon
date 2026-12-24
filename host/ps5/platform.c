@@ -351,12 +351,25 @@ pad_readings(const struct pad_reading **readings)
    return pad_player_readings(0, readings);
 }
 
+int pulse_rumble_suppressed(void);   /* host/dualsense/pulse_game.cpp: the haptics engine owns the pad (VIBRATION mode 1) */
+
 void
 pad_player_vibrate(int player, float large, float small)
 {
    const struct pad_player_state *state = pad_state(player);
    if (state == NULL)
       return;
+   /* (longshot) While Pulse haptics drives the DualSense's voice coils through the VIBRATION audio port
+      (vibration mode 1), the game's own Rumble Pak stream (OoT keeps sending values while drawing the bow
+      or in other held states) made the pad buzz continuously; drop it. Pulse plays its own effects. */
+   if (pulse_rumble_suppressed()) {
+      static int said;
+      if (!said && (large > 0.001f || small > 0.001f)) {
+         said = 1;
+         say("pad: player %d rumble taken over by Pulse haptics", player);
+      }
+      return;
+   }
    const float l = large < 0.0f ? 0.0f : large > 1.0f ? 1.0f : large;
    const float s = small < 0.0f ? 0.0f : small > 1.0f ? 1.0f : small;
    const uint8_t motors[2] = {(uint8_t)(l * 255.0f), (uint8_t)(s * 255.0f)};
