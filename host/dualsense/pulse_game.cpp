@@ -44,9 +44,29 @@ int scePadSetVibration(int32_t handle, const void *vibration);
 int scePadSetLightBar(int32_t handle, const void *color);
 }
 
+// On the console the stderr->klog reader is unavailable, so mirror pulse's own log lines
+// straight into a file the file manager can read (only while HOS_PULSE_STATS is on).
+static void (*pulse_real_hos_log)(const char *, ...) = &hos_log;
+namespace pulse { bool diag_enabled(); }
+static void pulse_diag_log(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (pulse::diag_enabled()) {
+        static FILE *f = nullptr;
+        if (!f) f = fopen("/data/homebrew/PPSA93339/logs/pulse_diag.log", "a");
+        if (f) { fputs(line, f); fputc('\n', f); fflush(f); }
+    }
+    pulse_real_hos_log("%s", line);
+}
+#define hos_log(...) pulse_diag_log(__VA_ARGS__)
+
 namespace pulse {
 
 static bool g_stats = false;
+bool diag_enabled() { return g_stats; }
 
 static int64_t ms_now(void) {
     struct timespec ts;
@@ -1226,7 +1246,7 @@ void pulse_start(void) {
         const char *se = getenv("HOS_PULSE_STATS");
         g_stats = se && *se && strcmp(se, "0") != 0;
         hx().DebugStats = g_stats;
-        hos_log("pulse: build 20261225-duck-diag (c2776ec) stats %d", (int)g_stats);
+        hos_log("pulse: build 20261225-diag-file stats %d", (int)g_stats);
         hos_log("pulse: haptic output gain %.2f, music suppress %.2f, stats %d", hx().OutputGain, hx().MusicSuppress, (int)g_stats);
     }
     g_running = 1;
