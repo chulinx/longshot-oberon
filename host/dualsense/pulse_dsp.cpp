@@ -160,8 +160,10 @@ float Haptics::SoundSide(Side &s, float x, float bright, bool right) {
 
 void Haptics::UpdateDuck() {
     int64_t now = nowMs();
-    float tgt = now < _hushUntil ? 0.03f : now < _duckUntil ? 0.45f : 1.0f;
-    _duckLvl += (tgt - _duckLvl) * 0.15f;
+    float tgt = now < _hushUntil.load(std::memory_order_relaxed) ? 0.03f :
+                now < _duckUntil.load(std::memory_order_relaxed) ? 0.45f : 1.0f;
+    // duck quickly so a procedural hit stands out, recover slowly so it doesn't pump
+    _duckLvl += (tgt - _duckLvl) * (tgt < _duckLvl ? 0.45f : 0.04f);
 }
 
 void Haptics::RenderLoops(float &l, float &r) {
@@ -184,12 +186,30 @@ void Haptics::Play(Fx fx, float strength, int n, float pan) {
     float g = FxGain(fx) * FxScale;
     HVoice *v = new HVoice(fx, std::clamp(strength, 0.1f, 1.5f), std::clamp(n, 1, 6), std::clamp(pan, -1.0f, 1.0f), (int)(++_seed * 2654435761u + 1));
     v->G = g;
+    // Hold back the continuous game-audio layer while a procedural action voice plays,
+    // otherwise the tanh output saturates on background low end and the action feels weak.
+    int duck = 100;
+    switch (fx) {
+    case Fx::Footstep: duck = 70; break;
+    case Fx::Swing: case Fx::SwingHeavy: case Fx::SpinRelease: case Fx::Finisher:
+    case Fx::Hit: case Fx::EnemyHit: case Fx::Slam: case Fx::Land: case Fx::Roll:
+    case Fx::ShieldBlock: case Fx::Thrust: case Fx::BowRelease: case Fx::SlingRelease:
+        duck = 220; break;
+    default: break;
+    }
+    Duck(duck);
     std::lock_guard<std::mutex> lk(_q_lock);
     _pending.push_back(v);
     if ((int)fx >= 0 && (int)fx < kFxCount) _played[(int)fx]++;
 }
-void Haptics::Duck(int ms) { _duckUntil = std::max(_duckUntil, nowMs() + ms); }
-void Haptics::Hush(int ms) { _hushUntil = std::max(_hushUntil, nowMs() + ms); }
+void Haptics::Duck(int ms) {
+    int64_t until = nowMs() + ms, cur = _duckUntil.load(std::memory_order_relaxed);
+    while (cur < until && !_duckUntil.compare_exchange_weak(cur, until, std::memory_order_relaxed)) {}
+}
+void Haptics::Hush(int ms) {
+    int64_t until = nowMs() + ms, cur = _hushUntil.load(std::memory_order_relaxed);
+    while (cur < until && !_hushUntil.compare_exchange_weak(cur, until, std::memory_order_relaxed)) {}
+}
 void Haptics::Reset() {
     std::lock_guard<std::mutex> lk(_q_lock);
     for (HVoice *v : _pending) delete v;

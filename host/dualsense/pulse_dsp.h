@@ -180,7 +180,7 @@ private:
     Biquad _wFlowL = Biquad::BandPass(55, 0.9), _wFlowR = Biquad::BandPass(55, 0.9);
     Biquad _wAirL = Biquad::BandPass(120, 0.8), _wAirR = Biquad::BandPass(120, 0.8);
     Biquad _wGrind = Biquad::BandPass(70, 1.2), _wSlide = Biquad::BandPass(180, 1.0), _wWind = Biquad::BandPass(100, 0.7);
-    int64_t _duckUntil = 0, _hushUntil = 0;
+    std::atomic<int64_t> _duckUntil{0}, _hushUntil{0};
     float _duckLvl = 1.0f;
     float _peakIn = 0, _peakOut = 0;
     double _hoofPhaseStore = 0, _swimPhaseStore = 0;

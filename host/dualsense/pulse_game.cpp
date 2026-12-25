@@ -888,7 +888,9 @@ struct Daemon {
             hos_log("pulse: aiming %s (child=%d ammo=%d fov=%.1f)", aiming ? "start" : "end", (int)child, ammo, s.fov);
         h.Aiming = aiming && ammo > 0;
         h.Rubber = child;
-        h.LowBoost = iron ? 1.45f : 1.0f;
+        // Running makes the game's own low-frequency mix loud and continuous; hold it back so
+        // the procedural footsteps stay discrete instead of blurring into a constant buzz.
+        h.LowBoost = iron ? 1.45f : (speed > 3.5f ? 0.55f : 1.0f);
         h.Pull = aiming ? pull : -1.0f;
         if (aiming && ammo > 0) {
             if (pull >= 0.95f && !full_draw) { play(Fx::Detent); quad.pulse(now, 0, 3, 250, 20); full_draw = true; }
@@ -905,7 +907,7 @@ struct Daemon {
             square_down = now;
             if (now - last_swing > 120) {
                 combo = now - last_swing < 650 ? std::min(combo + 1, 3) : 1;
-                float cs = combo == 1 ? 0.8f : combo == 2 ? 0.95f : 1.2f;
+                float cs = combo == 1 ? 1.0f : combo == 2 ? 1.15f : 1.4f;
                 bool two = weapon.find("Giant") != std::string::npos || weapon.find("Biggoron") != std::string::npos;
                 if (two) { play(Fx::SwingHeavy, cs, swing_dir); quad.pulse(now, 5, 5, 45, 160, 0, true, true); }
                 else {
@@ -927,8 +929,8 @@ struct Daemon {
         if ((!(buttons & 1) || !can_swing) && charge_target == 0) {
             if (charge >= 35 && can_swing) {
                 const float cf = std::clamp(charge / 100.0f, 0.0f, 1.0f);
-                play(Fx::SpinRelease, 1.25f + 0.65f * cf);
-                play(Fx::Finisher, 0.85f + 0.5f * cf);    // low body thump: the charged spin hits harder than a plain swing
+                play(Fx::SpinRelease, 1.4f + 0.8f * cf);
+                play(Fx::Finisher, 1.0f + 0.7f * cf);    // low body thump: the charged spin hits harder than a plain swing
                 flash(140, 200, 255, 300);
                 quad.pulse(now, 8, 8, 45, 150);
                 quad.pulse(now, 8, 0, 60, 110); quad.pulse(now, 0, 8, 60, 110, 120);
@@ -958,13 +960,13 @@ struct Daemon {
             const bool grounded = !in_air && fabsf(s.vy) < 0.75f && !under && !ride && !swim && !climb && !crawl && !cliff;
             if (grounded && speed > 0.45f && !paused && !busy && !hands_busy) {
                 double before = iron_ph;
-                iron_ph += (1.3f + speed * 0.42f) * dt;   // walk ~2.2/s, run ~3.5/s: distinct clicks, not a blur
+                iron_ph += (1.2f + speed * 0.32f) * dt;   // walk ~1.9/s, run ~2.9/s: clear gap between steps
                 if (floor(iron_ph) != floor(before)) {
                     bool left_foot = ((long)floor(iron_ph) & 1) == 0;
                     float pan = left_foot ? -0.5f : 0.5f;
                     if (iron) play(Fx::Footstep, 1.0f, 1, pan);
                     else {
-                        float st = std::clamp(0.10f + speed * 0.04f, 0.12f, 0.34f);   // walk ~0.19, run ~0.32
+                        float st = std::clamp(0.10f + speed * 0.035f, 0.12f, 0.30f);   // walk ~0.17, run ~0.28
                         play(Fx::Footstep, st, 1, pan);
                     }
                 }
