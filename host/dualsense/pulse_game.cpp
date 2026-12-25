@@ -903,6 +903,14 @@ struct Daemon {
         if (pull < 0.5f) dry_clicked = false;
 
         const bool can_swing = sword && !aiming && !paused && !busy && !hands_busy;
+        if (g_stats) {
+            static int64_t next_dbg = 0;
+            if (now >= next_dbg) {
+                next_dbg = now + 500;
+                hos_log("pulse: dbg speed=%.2f sword=%d aiming=%d busy=%d hands=%d paused=%d charge=%d anim=%s weapon=%s",
+                        speed, (int)sword, (int)aiming, (int)busy, (int)hands_busy, (int)paused, (int)charge, anim, weapon.c_str());
+            }
+        }
         if (can_swing && (buttons & 1) && !(prev_buttons & 1)) {
             square_down = now;
             if (now - last_swing > 120) {
@@ -1218,6 +1226,7 @@ void pulse_start(void) {
         const char *se = getenv("HOS_PULSE_STATS");
         g_stats = se && *se && strcmp(se, "0") != 0;
         hx().DebugStats = g_stats;
+        hos_log("pulse: build 20261225-duck-diag (c2776ec) stats %d", (int)g_stats);
         hos_log("pulse: haptic output gain %.2f, music suppress %.2f, stats %d", hx().OutputGain, hx().MusicSuppress, (int)g_stats);
     }
     g_running = 1;

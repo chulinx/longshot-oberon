@@ -65,6 +65,12 @@ void hos_ps5_klog_now(const char *fmt, ...) {
         !strstr(line, "gpu hang"))   /* (the GPU hang markers, RX_VK_CHECKPOINTS=1) */
         return;
     sceKernelDebugOutText(0, line);
+    /* Diagnostics: when HOS_PULSE_STATS is on, mirror pulse lines to a file so they can be
+       read through the file manager even when the klog reader is unavailable. */
+    if (strstr(line, "pulse:")) {
+        FILE *f = fopen("/data/homebrew/PPSA93339/logs/pulse_diag.log", "a");
+        if (f) { fputs(line, f); fclose(f); }
+    }
 }
 
 /* ---- the guest window ---------------------------------------------------------------------------------------- */
