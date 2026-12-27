@@ -935,7 +935,7 @@ struct Daemon {
             square_down = now;
             if (now - last_swing > 120) {
                 combo = now - last_swing < 650 ? std::min(combo + 1, 3) : 1;
-                float cs = combo == 1 ? 1.0f : combo == 2 ? 1.15f : 1.4f;
+                float cs = combo == 1 ? 1.0f : combo == 2 ? 1.2f : 1.5f;
                 bool two = weapon.find("Giant") != std::string::npos || weapon.find("Biggoron") != std::string::npos;
                 if (two) { play(Fx::SwingHeavy, cs, swing_dir); quad.pulse(now, 5, 5, 45, 160, 0, true, true); }
                 else {
@@ -957,12 +957,12 @@ struct Daemon {
         if ((!(buttons & 1) || !can_swing) && charge_target == 0) {
             if (charge >= 35 && can_swing) {
                 const float cf = std::clamp(charge / 100.0f, 0.0f, 1.0f);
-                play(Fx::SpinRelease, 1.4f + 0.8f * cf);
-                play(Fx::Finisher, 1.0f + 0.7f * cf);    // low body thump: the charged spin hits harder than a plain swing
+                play(Fx::SpinRelease, 1.0f + 0.4f * cf);
+                play(Fx::Finisher, 0.7f + 0.35f * cf);   // low body thump: stronger than a plain swing, without flat-topping tanh
                 flash(140, 200, 255, 300);
                 quad.pulse(now, 8, 8, 45, 150);
                 quad.pulse(now, 8, 0, 60, 110); quad.pulse(now, 0, 8, 60, 110, 120);
-                if (g_stats) hos_log("pulse: spin release charge=%d strength=%.2f", (int)charge, 1.15f + 0.55f * cf);
+                if (g_stats) hos_log("pulse: spin release charge=%d strength=%.2f", (int)charge, 1.0f + 0.4f * cf);
             }
             if (!(buttons & 1)) { charge = 0; square_down = -1; }
         } else charge = charge_target;
@@ -1123,7 +1123,10 @@ struct Daemon {
         }
 
         // audio layer gains
-        h.SoundGain = 1.0f * (talk || in_event ? 0.3f : 1.0f) * (critical ? 0.6f : 1.0f);
+        // Running makes the game's own low-frequency mix loud and continuous; hold it back so
+        // the procedural footsteps stay discrete instead of blurring into a constant buzz.
+        h.SoundGain = 1.0f * (talk || in_event ? 0.3f : 1.0f) * (critical ? 0.6f : 1.0f)
+                    * (speed > 3.5f ? 0.45f : 1.0f);
         h.Gain = 1.0f;
         set_body(child ? 1.15f : 0.92f, child ? 0.88f : 1.08f, material_of(map));
 

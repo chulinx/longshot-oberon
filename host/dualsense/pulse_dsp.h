@@ -110,7 +110,8 @@ class Haptics {
 public:
     static constexpr int Rate = 48000;
     float Gain = 1.0f, SoundGain = 1.0f;
-    float OutputGain = 2.4f;   // PS5 voice-coil port drive (the PC device is louder at the same PCM); HOS_PULSE_GAIN
+    float OutputGain = 1.25f;  // PS5 voice-coil port drive; tuned from console measurements so action transients
+                               // stay dynamic instead of flat-topping tanh (HOS_PULSE_GAIN overrides)
     float MusicSuppress = 1.0f;  // upstream default: hold back sustained background music; HOS_PULSE_MUSIC
     bool DebugStats = false;
     std::atomic<float> Charge{0}, Impact{0}, LowImpact{0}, ImpactL{0}, ImpactR{0};

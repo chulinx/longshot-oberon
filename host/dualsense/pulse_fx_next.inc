@@ -36,8 +36,8 @@
             case Fx::Swing: // sword cuts the air across the hands (N 1: left to right, 2: right to left)
             {
                 double p = Math.Clamp(t / 0.15, 0, 1);
-                float impact = Env(t, 0.001, 0.035) * Sin(t, 46) * 1.15f;
-                float body = Env(t, 0.002, 0.075) * Sin(t, 92) * 0.45f;
+                float impact = Env(t, 0.001, 0.03) * Sin(t, 74) * 1.1f;
+                float body = Env(t, 0.002, 0.06) * Sin(t, 120) * 0.35f;
                 float swish = Hann(t, 0.16) * Grain() * 0.55f;
                 float g = (impact + body + swish) * S;
                 float toR = (float)(N == 2 ? 1 - p : p);
@@ -46,12 +46,12 @@
             }
             case Fx::SpinRelease: // the spin goes once round both hands, ending in a crack; S scales with the charge
             {
-                float impact = Env(t, 0.001, 0.055) * Sin(t, 42) * 1.45f;
+                float impact = Env(t, 0.001, 0.04) * Sin(t, 70) * 1.25f;
                 float env = Hann(t, 0.42);
                 float a = (float)Math.Sin(2 * Math.PI * t / 0.42);
                 float g = S * (impact + env * (Grain() * 0.6f + Sin(t, 72) * 0.5f + Sin(t, 48) * 0.4f));
                 l = g * (0.75f - 0.25f * a); r = g * (0.75f + 0.25f * a);
-                float crack = S * Env(t - 0.28, 0.001, 0.06) * (Sin(t, 55) * 0.8f + Sin(t, 120) * 0.5f);
+                float crack = S * Env(t - 0.28, 0.001, 0.045) * (Sin(t, 85) * 0.7f + Sin(t, 160) * 0.4f);
                 l += crack; r += crack; done = t > 0.5; break;
             }
             case Fx::ShieldBlock: // metal ring + body shove, on the shield hand
@@ -432,13 +432,13 @@
                 l = r = (float)Math.Max(0, 1 - t / 2.5) * ((int)(t * 30) % 2 == 0 ? 1.0f : 0.4f) * Sin(t, 45) * 0.45f; done = t > 2.5; break;
 
             case Fx::Footstep: // a step: short, discrete weight + surface; S is its strength (iron boot passes 1.0)
-                l = r = S * (Env(t, 0.001, 0.018) * Sin(t, 46) * 0.9f + Env(t, 0.0005, 0.008) * Sin(t, 220) * 0.25f + MatTex(t, 0.4f)); done = t > 0.065; break;
+                l = r = S * (Env(t, 0.001, 0.016) * Sin(t, 85) * 0.95f + Env(t, 0.0005, 0.008) * Sin(t, 220) * 0.2f + MatTex(t, 0.3f)); done = t > 0.06; break;
 
             case Fx::SwingHeavy: // a two-handed blade: a slow broad arc with weight behind it (N 1 left->right, 2 right->left)
             {
                 double p = Math.Clamp(t / 0.28, 0, 1);
-                float impact = Env(t, 0.001, 0.055) * Sin(t, 40) * 1.35f;
-                float body = Env(t, 0.002, 0.11) * Sin(t, 78) * 0.5f;
+                float impact = Env(t, 0.001, 0.045) * Sin(t, 66) * 1.2f;
+                float body = Env(t, 0.002, 0.09) * Sin(t, 105) * 0.4f;
                 float swish = Hann(t, 0.26) * Grain() * 0.45f;
                 float g = (impact + body + swish) * S;
                 float toR = (float)(N == 2 ? 1 - p : p);
@@ -448,7 +448,7 @@
                 spk = Env(t, 0.0005, 0.12) * (Sin(t, 3300) + 0.5f * Sin(t, 4950)) * 0.1f;
                 l = r = Env(t, 0.0005, 0.05) * Sin(t, 330) * 0.15f; done = t > 0.25; break;
             case Fx::Finisher: // the last blow of a combo: body thump through both hands
-                l = r = S * (Env(t, 0.001, 0.07) * Sin(t, 42) * 1.3f + Env(t, 0.0005, 0.025) * Sin(t, 180) * 0.55f); done = t > 0.3; break;
+                l = r = S * (Env(t, 0.001, 0.05) * Sin(t, 70) * 1.15f + Env(t, 0.0005, 0.02) * Sin(t, 180) * 0.45f); done = t > 0.22; break;
             case Fx::Sparkle: // something precious nearby: a glint from its side
                 l = r = (Hann(t, 0.02) + Hann(t - 0.07, 0.02) * 0.6f + Hann(t - 0.13, 0.02) * 0.35f) * Sin(t, 300) * 0.35f * S;
                 spk = (Hann(t, 0.03) + Hann(t - 0.07, 0.03) * 0.6f) * Sin(t, 3800) * 0.08f * S; done = t > 0.17; break;
