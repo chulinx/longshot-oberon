@@ -22,6 +22,7 @@
 
 // host runtime helpers (hos_main.c / hos_mem.c)
 extern "C" void hos_log(const char *fmt, ...);
+extern "C" uint64_t hos_npad_buttons(uint64_t *age_ms);   /* host/nn_hid.c: the Switch word the game last read */
 extern "C" int hos_mem_region(uint64_t addr, uint64_t size);
 extern "C" void hos_sleep_ns(int64_t ns);
 #ifndef A64_HOST_BASE
@@ -622,6 +623,12 @@ struct Daemon {
     int64_t aim_since = -1, aim_end = -1; bool was_aiming = false, dry_clicked = false, full_draw = false;
     bool was_paused = false, was_grabbed = false;
     int64_t square_down = -1, dead_until = 0, dead_at = -1, grabbed_until = 0;
+    // a sword press that may still turn out to be a spin charge: the slash FX waits until ChargeWait is ruled out
+    int64_t pending_swing = -1;
+    int pending_dir = 1;
+    float pending_cs = 1.0f, pending_light = 1.0f;
+    bool pending_two = false, pending_ring = false;
+    bool in_charge = false;   // the game is in ChargeWait: holding the sword button for a spin attack
     int last_l2 = 0, last_r2 = 0;
     int64_t fuse_until = 0;
     int wall_side = 1;
@@ -690,13 +697,21 @@ struct Daemon {
                 hos_log("pulse: pad held 0x%08x l2=%.2f r2=%.2f", p.held, p.l2, p.r2);
             }
         }
+        // Follow the word the game itself reads (Switch bits, after the Controls page's bindings / layout preset):
+        // remapping a control (e.g. sword on another button) moves its haptics with it. No game read for 200 ms: none.
+        uint64_t nsw = 0;
+        {
+            uint64_t age = ~0ULL;
+            nsw = hos_npad_buttons(&age);
+            if (age > 200) nsw = 0;
+        }
         int buttons = 0;
-        if (p.held & PAD_CROSS) buttons |= 1;    // N64 B (Switch B / south): sword, cancel/back
-        if (p.held & PAD_CIRCLE) buttons |= 2;   // N64 A (Switch A / east): action / confirm
-        if (p.held & PAD_CROSS) buttons |= 4;
-        if (p.held & PAD_TRIANGLE) buttons |= 8;
-        if (p.held & PAD_L1) buttons |= 16;
-        if (p.held & PAD_R1) buttons |= 32;
+        if (nsw & (1ULL << 2)) buttons |= 1 | 4;   // Switch X = the game's N64 B (console telemetry 2026-12-27): sword, charge, back
+        if (nsw & (1ULL << 1)) buttons |= 2;       // Switch B = the game's N64 A: action / confirm (also advances text)
+        if (nsw & (1ULL << 3)) buttons |= 8;       // flute note: Switch Y
+        if (nsw & (1ULL << 0)) buttons |= 64;      // flute note: Switch A
+        if (nsw & (1ULL << 6)) buttons |= 16;      // flute note: Switch L
+        if (nsw & (1ULL << 7)) buttons |= 32;      // flute note: Switch R
         const bool released_l = (p.held & PAD_L1) == 0 && (p.held & PAD_R1) == 0;
 
         GameState s = read_state();
@@ -764,6 +779,9 @@ struct Daemon {
         const int max_mp = gd.get_int(H("PlayerStatus.MPMax"), 0);
         const bool critical = life > 0 && life <= 4;
 
+        // animation one-shots (first animation command changed to `name` this tick)
+        auto ent_anim = [&](const char *name) { return anim[0] && !strcmp(anim, name) && last_anim != name; };
+
         // ---------- one-shot action reactions (Actions.cs) ----------
         if (entered("Rolling")) { play(Fx::Roll); quad.pulse(now, 4, 0, 40, 60); quad.pulse(now, 0, 4, 40, 60, 150); }
         if (entered("BackFlip")) play(Fx::Flip, 1, 1);
@@ -802,7 +820,7 @@ struct Daemon {
         if (entered_any({"InterruptSongOfTheStormNoticeOutside", "InterruptSongOfTheStormNoticeInside"})) { play(Fx::Thunder); flash(230, 230, 255, 200); quad.pulse(now, 6, 6, 30, 400, 0, true, true); }
         if (entered("Drawn")) { play(Fx::SwordDraw); quad.pulse(now, 0, 5, 60, 70, 200); }
         if (entered("Sheathed")) { play(Fx::Sheathe); quad.pulse(now, 0, 3, 80, 40, 120); }
-        if ((talk || (anim[0] && !strncmp(anim, "EvtTalk", 7))) && (buttons & 4) && !(prev_buttons & 4)) play(Fx::TextTick);
+        if ((talk || (anim[0] && !strncmp(anim, "EvtTalk", 7))) && (buttons & 2) && !(prev_buttons & 2)) play(Fx::TextTick);
         if (entered("Dash")) { play(Fx::Dash); quad.pulse(now, 3, 3, 45, 90); }
         if (entered("DodgeAttack")) { play(Fx::Dodge); quad.pulse(now, 4, 0, 80, 60); }
         if (entered("BackStep")) { play(Fx::Dodge, 0.9f); quad.pulse(now, 2, 2, 60, 50, 60); }
@@ -817,6 +835,14 @@ struct Daemon {
         if (entered_any({"InterruptFallFromRidable", "ForceDismount"})) play(Fx::Down, 1.2f);
         if (entered("InterruptDrown")) play(Fx::DeathDrown, 0.8f);
         if (entered("InterruptHammer")) { play(Fx::Hammer); quad.pulse(now, 8, 8, 30, 160); }
+        // Megaton Hammer: the game's own swing plays CutS1 then CutHammerAfter (the blow has landed; console
+        // telemetry 2026-12-27); world.use is not an ItemID there (it read 7 during the hammer)
+        if (ent_anim("CutHammerAfter")) {
+            play(Fx::Hammer, 1.25f);
+            quad.pulse(now, 8, 8, 30, 170);
+            quad.pulse(now, 8, 8, 55, 80, 90);
+            if (g_stats) hos_log("pulse: hammer down (anim)");
+        }
         if (entered("PickUp")) { play(Fx::PickUp); if (g_stats) hos_log("pulse: verb PickUp"); }
         if (entered("AttachChemical") || entered("InterruptLightChemical")) { play(Fx::Ignite); flash(255, 140, 40, 300); }
         if (entered("Fishing")) play(Fx::Cast);
@@ -854,12 +880,14 @@ struct Daemon {
         // ocarina: each note button pitches the loop while held (Actions.cs); with the ocarina merely out the loop is silent
         float note_loop = 0.0f;
         if (music) {
-            if (buttons & 16) { h.NoteHz = 178; note_loop = 1.0f; }
+            // the game's flute buttons (upstream Actions.cs Notes): Circle (Switch A), L1, R1, Square (Switch Y), Triangle (Switch X)
+            if (buttons & 64) { h.NoteHz = 150; note_loop = 1.0f; }
+            else if (buttons & 16) { h.NoteHz = 178; note_loop = 1.0f; }
             else if (buttons & 32) { h.NoteHz = 224; note_loop = 1.0f; }
-            else if (buttons & 1) { h.NoteHz = 252; note_loop = 1.0f; }
-            else if (buttons & 8) { h.NoteHz = 300; note_loop = 1.0f; }
+            else if (buttons & 8) { h.NoteHz = 252; note_loop = 1.0f; }
+            else if (buttons & 1) { h.NoteHz = 300; note_loop = 1.0f; }
             else h.NoteHz = 150;
-            if (note_loop > 0.0f && !(prev_buttons & 0x3F)) play(Fx::NoteOn);
+            if (note_loop > 0.0f && !(prev_buttons & 0x7F)) play(Fx::NoteOn);
         }
         set_loop(Loop::Note, note_loop);
         h.HoofPan = std::clamp(-(pull - 0.5f) * 0.0f, -1.0f, 1.0f);
@@ -923,6 +951,14 @@ struct Daemon {
         if (pull < 0.5f) dry_clicked = false;
 
         const bool can_swing = sword && !aiming && !paused && !busy && !hands_busy;
+        static const bool anim_log = []() { const char *e = getenv("HOS_PULSE_ANIMLOG"); return e && *e && strcmp(e, "0") != 0; }();
+        if (g_stats && anim_log) {
+            static char last_diag_anim[64] = "";
+            if (strcmp(anim, last_diag_anim) != 0) {
+                snprintf(last_diag_anim, sizeof last_diag_anim, "%s", anim);
+                hos_log("pulse: anim %s (use=%d speed=%.2f)", anim, world.use, speed);
+            }
+        }
         if (g_stats) {
             static int64_t next_dbg = 0;
             if (now >= next_dbg) {
@@ -931,32 +967,52 @@ struct Daemon {
                         speed, (int)sword, (int)aiming, (int)busy, (int)hands_busy, (int)paused, (int)charge, anim, weapon.c_str());
             }
         }
-        if (can_swing && (buttons & 1) && !(prev_buttons & 1)) {
+        const bool sword_down = (buttons & 1) != 0;
+        if (can_swing && sword_down && !(prev_buttons & 1)) {
             square_down = now;
+            in_charge = false;
+            pending_swing = -1;
             if (now - last_swing > 120) {
                 combo = now - last_swing < 650 ? std::min(combo + 1, 3) : 1;
-                float cs = combo == 1 ? 1.0f : combo == 2 ? 1.2f : 1.5f;
-                bool two = weapon.find("Giant") != std::string::npos || weapon.find("Biggoron") != std::string::npos;
-                if (two) { play(Fx::SwingHeavy, cs, swing_dir); quad.pulse(now, 5, 5, 45, 160, 0, true, true); }
-                else {
-                    float light = weapon.find("Kokiri") != std::string::npos ? 0.85f : 1.0f;
-                    int tf = weapon.find("Kokiri") != std::string::npos ? 110 : 85;
-                    play(Fx::Swing, cs * light, swing_dir);
-                    int a1 = (int)(3 * cs), a2 = (int)(4.5f * cs);
-                    if (swing_dir == 1) { quad.pulse(now, a1, 0, tf, 50); quad.pulse(now, 0, a2, tf, 60, 70); }
-                    else { quad.pulse(now, 0, a1, tf, 50); quad.pulse(now, a2, 0, tf, 60, 70); }
-                    if (weapon.find("Master") != std::string::npos) play(Fx::BladeRing, cs);
-                }
+                pending_cs = combo == 1 ? 1.0f : combo == 2 ? 1.2f : 1.5f;
+                pending_two = weapon.find("Giant") != std::string::npos || weapon.find("Biggoron") != std::string::npos;
+                pending_light = weapon.find("Kokiri") != std::string::npos ? 0.85f : 1.0f;
+                pending_ring = weapon.find("Master") != std::string::npos;
+                pending_dir = swing_dir;
+                pending_swing = now;
                 swing_dir = 3 - swing_dir;
                 last_swing = now;
             }
         }
+        // A press is a slash unless the game enters its spin-charge stance (ChargeWait): then no slash thump at
+        // all, only the rising charge buzz and the release. A quick tap vibrates as it is let go.
+        if (pending_swing >= 0) {
+            if (!strncmp(anim, "Charge", 6)) {
+                in_charge = true;
+                pending_swing = -1;
+            } else if (!sword_down || now - pending_swing >= 90) {
+                const int64_t at = now;
+                if (pending_two) {
+                    play(Fx::SwingHeavy, pending_cs, pending_dir);
+                    quad.pulse(at, 5, 5, 45, 160, 0, true, true);
+                } else {
+                    int tf = pending_light < 1.0f ? 110 : 85;
+                    play(Fx::Swing, pending_cs * pending_light, pending_dir);
+                    int a1 = (int)(3 * pending_cs), a2 = (int)(4.5f * pending_cs);
+                    if (pending_dir == 1) { quad.pulse(at, a1, 0, tf, 50); quad.pulse(at, 0, a2, tf, 60, 70); }
+                    else { quad.pulse(at, 0, a1, tf, 50); quad.pulse(at, a2, 0, tf, 60, 70); }
+                    if (pending_ring) play(Fx::BladeRing, pending_cs);
+                }
+                pending_swing = -1;
+            }
+        }
         int charge_target = 0;
-        if ((buttons & 1) && square_down >= 0 && can_swing && now - square_down > 350)
+        if (sword_down && square_down >= 0 && can_swing && now - square_down > 350)
             charge_target = (int)std::min(100.0f, (now - square_down - 350) * 100.0f / 900.0f);
-        if ((!(buttons & 1) || !can_swing) && charge_target == 0) {
-            if (charge >= 35 && can_swing) {
-                const float cf = std::clamp(charge / 100.0f, 0.0f, 1.0f);
+        if ((!sword_down || !can_swing) && charge_target == 0) {
+            if ((in_charge || charge >= 35) && can_swing) {
+                // the game played ChargeAttack: any spin, even a short one, gets the release thump
+                const float cf = std::clamp(std::max<int64_t>(charge, 30) / 100.0f, 0.0f, 1.0f);
                 play(Fx::SpinRelease, 1.0f + 0.4f * cf);
                 play(Fx::Finisher, 0.7f + 0.35f * cf);   // low body thump: stronger than a plain swing, without flat-topping tanh
                 flash(140, 200, 255, 300);
@@ -964,28 +1020,34 @@ struct Daemon {
                 quad.pulse(now, 8, 0, 60, 110); quad.pulse(now, 0, 8, 60, 110, 120);
                 if (g_stats) hos_log("pulse: spin release charge=%d strength=%.2f", (int)charge, 1.0f + 0.4f * cf);
             }
-            if (!(buttons & 1)) { charge = 0; square_down = -1; }
+            if (!sword_down) { charge = 0; square_down = -1; pending_swing = -1; in_charge = false; }
         } else charge = charge_target;
         h.Charge = charge / 100.0f;
         if (charge >= 100 && !full_charge) { play(Fx::Detent); quad.pulse(now, 3, 3, 250, 25); flash(140, 200, 255, 120); full_charge = true; }
         if (charge < 100) full_charge = false;
 
-        // ---- air / landing by fall speed (Daemon.cs, threshold lowered so normal jumps register here) ----
-        if (s.vy < -1.0f || s.vy > 1.8f) {
+        // ---- air / landing: a real jump or fall (the game's own verb/animation), not the small vy dips of
+        //      running over uneven ground: those used to fire Land, suppress steps and reset the step phase ----
+        const bool air_now = has_any({"Jump", "StepJump", "CliffHoldJump", "RideJump", "BackFlip", "JumpAttack",
+                                      "FallAttack", "Fall", "WaterJump"}) ||
+                             !strncmp(anim, "Jump", 4) || !strncmp(anim, "Fall", 4) || s.vy < -8.0f;
+        if (air_now) {
             if (!in_air) { in_air = true; air_min_at = now; min_vy = 0; }
             if (s.vy < min_vy) min_vy = s.vy;
         }
         if (in_air) {
-            if (fabsf(s.vy) < 0.75f && min_vy < -1.2f && now - air_min_at > 100) {
-                float st = std::clamp((-min_vy - 0.8f) / 6.0f, 0.35f, 1.15f);
-                play(Fx::Land, st * (iron ? 1.4f : 1.0f));
-                if (g_stats) hos_log("pulse: land vy=%.2f st=%.2f", min_vy, st);
+            if (now - air_min_at > 60 && !air_now) {   // the game left its jump/fall: touched down
+                if (min_vy < -1.2f) {
+                    float st = std::clamp((-min_vy - 0.8f) / 6.0f, 0.35f, 1.15f);
+                    play(Fx::Land, st * (iron ? 1.4f : 1.0f));
+                    if (g_stats) hos_log("pulse: land vy=%.2f st=%.2f", min_vy, st);
+                }
                 in_air = false; min_vy = 0; iron_ph = 0;
-            } else if (now - air_min_at > 1500) { in_air = false; min_vy = 0; }
+            } else if (now - air_min_at > 2500) { in_air = false; min_vy = 0; }
         }
         // ---- walking / running / iron-boot steps (no trigger chatter: coils only) ----
         {
-            const bool grounded = !in_air && fabsf(s.vy) < 0.75f && !under && !ride && !swim && !climb && !crawl && !cliff;
+            const bool grounded = !in_air && !air_now && fabsf(s.vy) < 2.5f && !under && !ride && !swim && !climb && !crawl && !cliff;
             if (grounded && speed > 0.45f && !paused && !busy && !hands_busy) {
                 double before = iron_ph;
                 iron_ph += (1.2f + speed * 0.32f) * dt;   // walk ~1.9/s, run ~2.9/s: clear gap between steps
@@ -1015,19 +1077,22 @@ struct Daemon {
                 else if (aiming && dry_clicked) tr = raw_feedback(2, 8);
                 else if (aiming) tr = raw_feedback(1, 2);
                 else tr = raw_weapon(2, 4, std::clamp(8 + heavy, 1, 8));
+                // L2 carries the shield: the Deku (wooden) shield is light and starts further in; the metal
+                // shields (Hylian, Mirror) press from the top; any other shield in between.
+                bool tl_scaled = true;
                 if (shield.find("Mirror") != std::string::npos || shield.find("Hylian") != std::string::npos)
-                    tl = raw_feedback(0, std::clamp(8 + heavy, 1, 8));
+                    tl = raw_scale(raw_feedback(0, std::clamp(8 + heavy, 1, 8)), 0.60f);   // 8 -> 5
                 else if (shield.find("Deku") != std::string::npos)
-                    tl = raw_slope(0, 9, std::clamp(6 + heavy, 1, 8), 8);
+                    tl = raw_scale(raw_feedback(1, std::clamp(4 + heavy, 1, 8)), 0.45f);   // 4 -> 2, from position 1
                 else
-                    tl = raw_feedback(1, std::clamp(5 + heavy, 1, 8));
+                    tl = raw_scale(raw_feedback(1, std::clamp(6 + heavy, 1, 8)), 0.45f);   // 6 -> 3, from position 1
                 if (move_r) tr = mr;
-                if (move_l) tl = ml;
+                if (move_l) { tl = ml; tl_scaled = false; }
                 if (charge > 0) {
                     float cf = charge / 100.0f;
                     tr = tl = raw_vibration(0, 2 + (int)(6 * cf), 30 + (int)(60 * cf));
                 }
-                if (ride) tr = tl = raw_feedback(1, 4);
+                if (ride) { tr = tl = raw_feedback(1, 4); tl_scaled = false; }
                 if (low && now >= next_beat) {
                     play(Fx::Heartbeat, critical ? 1.1f : 0.8f);
                     if (!busy) {
@@ -1038,7 +1103,7 @@ struct Daemon {
                 }
                 if (busy) tr = tl = raw_off();
                 tr = raw_scale(tr, 0.45f);    // triggers.R2: gentle, L2-like damping
-                tl = raw_scale(tl, 0.45f);    // triggers.L2: lighter than the upstream 0.75
+                if (!tl_scaled) tl = raw_scale(tl, 0.45f);    // triggers.L2: lighter than the upstream 0.75 (shields scale their own)
                 quad.apply(now, tr, tl);
                 if (now < r_tick_until) tr = raw_vibration(3, 6, 60);
                 if (now < l_kick_until) tl = raw_vibration(0, 8, 35);
@@ -1161,6 +1226,7 @@ struct Daemon {
 
         prev_buttons = buttons;
         prev_active = active;
+        last_anim = anim;
         (void)released_l; (void)last_l2; (void)last_r2;
     }
 };

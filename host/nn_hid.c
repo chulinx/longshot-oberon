@@ -1166,6 +1166,20 @@ static void read_input(uint64_t *buttons, uint64_t *taps, int32_t stick[4]) {
 static void vibration_send(uint64_t handle, uint64_t value);
 volatile int64_t hos_hid_last_read;
 
+/* (Longshot Pulse, 2026-12-27) the Switch button word the game itself last read: after the Controls page's
+   bindings, the layout preset, the hold toggles and the flute's note keys. host/dualsense/pulse_game.cpp follows
+   it, so haptics keep following a remapped control (say sword moved to another button) instead of a physical key. */
+static volatile uint64_t npad_word_last;
+static volatile int64_t npad_word_ns;
+uint64_t hos_npad_buttons(uint64_t *age_ms) {
+    const int64_t ns = __atomic_load_n(&npad_word_ns, __ATOMIC_RELAXED);
+    if (age_ms) {
+        const int64_t now = hos_now_ns();
+        *age_ms = ns > 0 && now >= ns ? (uint64_t)((now - ns) / 1000000) : ~0ULL;
+    }
+    return __atomic_load_n(&npad_word_last, __ATOMIC_RELAXED);
+}
+
 /* GetNpadStates(State* out, int count, unsigned int const& npadId): the latest state first */
 static void npad_states(Ctx *c) {
     uint64_t out = ARG(0);
@@ -1241,11 +1255,18 @@ static void npad_states(Ctx *c) {
     uint64_t hos_frame_step_buttons(uint64_t buttons);   /* nn_vi.c: the frame step of the wheel and quick menus */
     if (connected) buttons = hos_frame_step_buttons(buttons);
     int64_t s = ++sampling;
+    const uint64_t word = oc_pad_word(buttons);
+    if (connected) {
+        __atomic_store_n(&npad_word_last, word, __ATOMIC_RELAXED);
+        __atomic_store_n(&npad_word_ns, hos_now_ns(), __ATOMIC_RELAXED);
+    } else {
+        __atomic_store_n(&npad_word_last, 0, __ATOMIC_RELAXED);
+    }
     for (int i = 0; i < count; i++) {
         uint64_t e = out + (uint64_t)i * STATE_SIZE;
         memset(GP(e), 0, STATE_SIZE);
         G64(e) = (uint64_t)(s - i);
-        G64(e + 8) = oc_pad_word(buttons);   /* (while the game waits for a note button, the five are the controls: oc_notes) */
+        G64(e + 8) = word;   /* (while the game waits for a note button, the five are the controls: oc_notes) */
         memcpy(GP(e + 16), stick, 16);
         G32(e + 32) = connected ? ATTR_CONNECTED : 0;
     }
