@@ -1,8 +1,5 @@
-/* (longshot) PS5 controller speaker: the game's mixer (host/nn_audio.c) hands the sounds of the controller-speaker
-   routes (host/audio_source.c) to hos_pad_speaker_write, mono at 48 kHz; this file plays them on the DualSense's own
-   speaker through the console's pad speaker audio port (sceAudioOutOpen type 4, "PADSPK"). The console routes that
-   port to the user's controller (USB or Bluetooth); the rows and options are read from longshot_options.ini
-   (pad_speaker_*, as upstream's Controller speaker page and Audio rows). */
+/* (longshot) The controller speaker on the PS5: the game's mixer (host/nn_audio.c) hands the sounds of the routes sent there (host/audio_source.c) to
+   hos_pad_speaker_write, mono at 48 kHz, and host/pad_speaker.c plays them through the console's port for the controller's speaker. */
 #pragma once
 #include <stdint.h>
 
@@ -20,4 +17,4 @@ void hos_pad_speaker_write_stereo(const int16_t *pcm, int frames, int channels);
 void hos_pad_speaker_quiet_seen(int percent);
 int hos_pad_speaker_rumble_percent(void);
 void hos_pad_speaker_shutdown(void);
-void hos_ps5_routes_refresh(void);
+int hos_pad_speaker_row(void);                             /* the menu's Controller speaker: 0 off, 1 the controller, 2 the TV too */

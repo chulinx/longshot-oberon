@@ -1,15 +1,13 @@
-/* (longshot) PS5 controller speaker (host/pad_speaker.h): routes the controller-speaker sounds to the DualSense's
-   speaker through the console's pad speaker port. The mix comes from host/nn_audio.c as mono 48 kHz floats; a thread
-   here converts them to 16-bit mono and feeds sceAudioOutOutput (port type 4, PADSPK: the console sends it to the user's
-   controller's speaker, USB or Bluetooth, with its own HID/BT path). Options come from longshot_options.ini:
-     pad_speaker_enabled (default 1), pad_speaker_volume (0-200, default 100), pad_speaker_sync (-100..150 ms, default 0;
-     below 0 the TV copy of Controller + TV sounds is held back by host/nn_audio.c)
-   HOS_PAD_SPEAKER=0 disables, HOS_PAD_SPEAKER=1 forces on even with rows Off (testing); HOS_PAD_SPEAKER_GAIN=<pct>
-   scales the samples (default 100). */
+/* (longshot) The controller speaker on the PS5 (host/pad_speaker.h): the sounds of the routes sent there, through the console's own port for the controller's
+   speaker (sceAudioOutOpen type 4), which takes them to the user's controller by cable or Bluetooth. host/nn_audio.c mixes them, mono, 48 kHz; a thread
+   here makes them 16 bits and hands them over. chulinx's port (host/audio_source.c says of what).
+   (2026-12-28, SPK1) By the menu's Controller speaker and Controller speaker volume rows, live. Off: no thread, no port, no archive read.
+   HOS_PAD_SPEAKER=0: off whatever the row says; =1 or 2: the row for a run. HOS_PAD_SPEAKER_SYNC=<ms> (-100 to 0): the TV's copy of a sound held back, for a TV
+   ahead of the controller. */
 #include "pad_speaker.h"
 #include "audio_source.h"
-#include "options_path.h"
 #include "hos.h"
+#include "../gpu/vk/vk_api.h"   /* (HOS_OPT_PAD_SPEAKER) */
 #include "ps5/platform.h"
 #include <math.h>
 #include <stdio.h>
@@ -36,46 +34,31 @@ static volatile LONG enabled = 1, port_open, thread_started, closing;
 static volatile LONG volume = 100, sync_ms = 0;
 static int32_t port = -1;
 static HANDLE thread;
-static int gain_env = 100;
-static int env_init;
 
-static int ini_int(const char *key, int otherwise) {
-    const char *path = hos_options_file();
-    if (!path || !*path) return otherwise;
-    FILE *f = fopen(path, "r");
-    if (!f) return otherwise;
-    char line[160];
-    const size_t kl = strlen(key);
-    int v = otherwise;
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, key, kl) || line[kl] != '=') continue;
-        const char *val = line + kl + 1;
-        if (val[0] == 't' || val[0] == 'T') v = 1;
-        else if (val[0] == 'f' || val[0] == 'F') v = 0;
-        else v = atoi(val);
-        break;
+int rx_option(int id, int otherwise);
+int hos_pad_speaker_row(void) {
+    static int env = -2;
+    if (env == -2) {
+        const char *e = getenv("HOS_PAD_SPEAKER");
+        env = e && *e ? atoi(e) < 0 ? 0 : atoi(e) > 2 ? 2 : atoi(e) : -1;
     }
-    fclose(f);
-    return v;
+    return env >= 0 ? env : rx_option(HOS_OPT_PAD_SPEAKER, 0);
 }
 static void settings_refresh(void) {
-    const char *e = getenv("HOS_PAD_SPEAKER");
-    enabled = e && *e ? atoi(e) != 0 : ini_int("pad_speaker_enabled", 1);
-    int v = ini_int("pad_speaker_volume", 100);
+    enabled = hos_pad_speaker_row() != 0;
+    const int v = rx_option(HOS_OPT_PAD_SPEAKER_VOLUME, 100);
     volume = v < 0 ? 0 : v > 200 ? 200 : v;
-    int s = ini_int("pad_speaker_sync", 0);
-    sync_ms = s < -100 ? -100 : s > 150 ? 150 : s;
-    if (!env_init) {
-        env_init = 1;
-        const char *g = getenv("HOS_PAD_SPEAKER_GAIN");
-        if (g && *g) gain_env = atoi(g);
-    }
-    hos_ps5_routes_refresh();
+    static int once;
+    if (once) return;
+    once = 1;
+    const char *g = getenv("HOS_PAD_SPEAKER_SYNC");
+    const int s = g && *g ? atoi(g) : 0;
+    sync_ms = s < -100 ? -100 : s > 0 ? 0 : s;
 }
 
 static float speaker_scale(void) {
     const float v = (float)__atomic_load_n(&volume, __ATOMIC_RELAXED) / 100.0f;
-    return (v <= 1.0f ? v : 1.0f + (v - 1.0f) * 3.0f) * ((float)gain_env / 100.0f);
+    return v <= 1.0f ? v : 1.0f + (v - 1.0f) * 3.0f;
 }
 
 /* 250 Hz high pass (the DualSense's small speaker only loses bass) and a look-ahead-free soft limiter, as upstream
@@ -111,7 +94,8 @@ static uint32_t ring_fill(void) { return __atomic_load_n(&ring_w, __ATOMIC_ACQUI
 
 static int pad_open_port(void) {
     int32_t user = -1, handle = -1;
-    int32_t u = pad_player_ids(0, &user, &handle) && user >= 0 ? user : 0xff;
+    if (!pad_player_ids(0, &user, &handle) || user < 0) return -1;   /* (no controller yet: asked again) */
+    int32_t u = user;
     (void)sceAudioOutInit();
     int32_t p = sceAudioOutOpen(u, PAD_PORT_TYPE_SPEAKER, 0, PAD_GRAIN, HOS_PAD_SPEAKER_RATE, PAD_FORMAT_S16_MONO);
     if (p < 0 && u != 0xff) p = sceAudioOutOpen(0xff, PAD_PORT_TYPE_SPEAKER, 0, PAD_GRAIN, HOS_PAD_SPEAKER_RATE, PAD_FORMAT_S16_MONO);
@@ -127,13 +111,14 @@ static int pad_open_port(void) {
 static DWORD WINAPI pad_thread(void *unused) {
     (void)unused;
     int16_t grain[PAD_GRAIN];
-    int primed = 0, last_refresh = -100000;
+    int primed = 0;
+    int64_t last_refresh = -1000;
     uint64_t next_try = 0;
     dsp_init();
     for (;;) {
         if (closing) break;
-        if (hos_now_ns() / 1000000 - last_refresh >= 1000) {
-            last_refresh = (int)(hos_now_ns() / 1000000);
+        if ((int64_t)(hos_now_ns() / 1000000) - last_refresh >= 200) {
+            last_refresh = (int64_t)(hos_now_ns() / 1000000);
             settings_refresh();
         }
         if (!enabled) {
@@ -202,6 +187,10 @@ static void start_once(void) {
 }
 
 int hos_pad_speaker_active(void) {
+    if (!__atomic_load_n(&thread_started, __ATOMIC_RELAXED)) {   /* (off since the start: asked now and then, by the mixer at each of its frames) */
+        static int ask;
+        if (ask++ % 40 || !hos_pad_speaker_row()) return 0;
+    }
     start_once();
     return __atomic_load_n(&port_open, __ATOMIC_ACQUIRE) != 0;
 }
@@ -215,7 +204,7 @@ void hos_pad_speaker_shutdown(void) { InterlockedExchange(&closing, 1); }
 
 int hos_pad_speaker_tv_delay(void) {
     const int s = __atomic_load_n(&sync_ms, __ATOMIC_RELAXED);
-    return s < 0 ? -s * 48 : 0;   /* 48 samples a millisecond; above 0 the pad waits instead (TV plays at once) */
+    return s < 0 ? -s * 48 : 0;   /* (48 samples a millisecond) */
 }
 
 void hos_pad_speaker_write(const float *mono, int frames) {

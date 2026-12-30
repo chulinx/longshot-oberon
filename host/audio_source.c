@@ -1,12 +1,13 @@
-/* (longshot) The game's sounds routed for the controller speaker, PS5 port.
-   Upstream Longshot reads the player's Sound/Resource/*.bars.zs archives (zstd frames made with the game's own
-   dictionary, host/audio_source.c + host/zs.c) and maps each BWAV's checksum to a sound kind ("route"). The kinds are
-   defined by the controller-speaker mod upstream; here the same archive/asset patterns are built in, and the mode of
-   each row comes from longshot_options.ini (pad_speaker_* keys, or defaults as upstream's Controller speaker page).
-   On PS5 the archives are read in place from the title's .nup (host/ps5/nup_romfs.c). No game data ships in the build. */
+/* (longshot) The game's sounds routed for the controller speaker, on the PS5.
+   Upstream Longshot reads the player's Sound/Resource archives (.bars.zs: zstd frames made with the game's own dictionary, host/audio_source.c and host/zs.c) and
+   maps each wave's checksum to a kind of sound (a "route"), which its controller-speaker mod names. Here the same patterns are built in. The archives are read
+   in place from the title's game file (host/ps5/nup_romfs.c); no game data is in the build.
+   chulinx's port for this fork (github.com/chulinx/longshot-oberon, branch feat/ps5-dualsense-speaker, 248b3f6), after upstream's.
+   (2026-12-28, SPK1) The menu's Controller speaker row in place of the branch's keys in longshot_options.ini, off at first: with it off nothing here runs, no
+   archive is read and no port is opened. */
 #include "hos.h"
 #include "audio_source.h"
-#include "options_path.h"
+#include "pad_speaker.h"
 #include "ps5/nup_romfs.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,43 +26,28 @@ int hos_audio_source_ready(void);
 int hos_audio_source_of(uint64_t data, uint32_t *crc);
 int hos_audio_source_trace(void);
 
-/* ---- the rows of the Controller speaker page (upstream game/mods/controller-speaker) ---- */
-enum {
-    S_TARGET, S_NAVI_SOUND, S_NAVI_VOICE, S_OCARINA, S_AGONY, S_FAIRY, S_PICKUP, S_LOW_HEALTH,
-    S_FISHING, S_BOTTLE, S_ITEM, S_UI, S_COUNT
-};
-static const char *const setting_key[S_COUNT] = {
-    "pad_speaker_target", "pad_speaker_navi_sound", "pad_speaker_navi_voice", "pad_speaker_ocarina",
-    "pad_speaker_agony", "pad_speaker_fairy", "pad_speaker_pickup", "pad_speaker_low_health",
-    "pad_speaker_fishing", "pad_speaker_bottle", "pad_speaker_item", "pad_speaker_ui",
-};
-static const int setting_default[S_COUNT] = {1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 2, 1};
-
-#define NAVI "Npc_Navi|Dm_Npc_Navi"
+/* ---- the kinds of sounds: what they are in the player's archives, and where they are heard with the row at "Controller" ---- */
+#define GUIDE "Npc_Navi|Dm_Npc_Navi"
 #define INTERFACE "UI_Static*"
-typedef struct { int setting; const char *archive, *asset; int rumble; } RouteDef;
+typedef struct { int mode; const char *archive, *asset; int rumble; } RouteDef;
 static const RouteDef route_def[] = {
-    { S_TARGET, NAVI, "*SE_Navi_Lock*", 100 },
-    { S_NAVI_SOUND, NAVI, "*SE_Navi_*", 100 },
-    { S_NAVI_VOICE, "NV_*_Custom_Navi*", "*", 100 },
-    { S_OCARINA, "Ocarina", "*", 50 },
-    { S_AGONY, "Armor_Child_AgonyStone", "*", 100 },
-    { S_FAIRY, "Fairy|RevivalFairy", "*", 100 },
-    { S_PICKUP, "Obj_Rupee*|Obj_Heart*|DropItem|Obj_Token_Gold|Obj_MagicJar_*", "*", 100 },
-    { S_PICKUP, INTERFACE, "*SE_UI_PickUp_*|*SE_Sys_HeartRecover*|*SE_Sys_KeySmallGet*|*SE_Sys_BossKeyGet*"
-                          "|*SE_Sys_PieceofHeart*|*SE_Sys_PeaceOfHeart*|*SE_Sys_HeartMax_Up*|*SE_Sys_MagicRecover*", 100 },
-    { S_LOW_HEALTH, "Player", "*SE_Sys_HeartAlert*", 100 },
-    { S_FISHING, "Weapon_FishingRod|Weapon_Lure|Weapon_SinkingLure", "*", 100 },
-    { S_FISHING, "Animal_Fish_*", "*Bite*|*Hooking*", 100 },
-    { S_BOTTLE, "Weapon_Bottle_*", "*", 100 },
-    { S_ITEM, "Item_*|Weapon_Range_*", "*", 100 },
-    { S_UI, INTERFACE, "*SE_Sys_*|*SE_UI_*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, GUIDE, "*SE_Navi_Lock*", 100 },                                  /* (targeting) */
+    { HOS_PAD_SPEAKER_BOTH, GUIDE, "*SE_Navi_*", 100 },                                      /* (the guide's own sounds) */
+    { HOS_PAD_SPEAKER_ONLY, "NV_*_Custom_Navi*", "*", 100 },                                 /* (and calls) */
+    { HOS_PAD_SPEAKER_BOTH, "Ocarina", "*", 50 },
+    { HOS_PAD_SPEAKER_ONLY, "Armor_Child_AgonyStone", "*", 100 },
+    { HOS_PAD_SPEAKER_BOTH, "Fairy|RevivalFairy", "*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, "Obj_Rupee*|Obj_Heart*|DropItem|Obj_Token_Gold|Obj_MagicJar_*", "*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, INTERFACE, "*SE_UI_PickUp_*|*SE_Sys_HeartRecover*|*SE_Sys_KeySmallGet*|*SE_Sys_BossKeyGet*"
+                                       "|*SE_Sys_PieceofHeart*|*SE_Sys_PeaceOfHeart*|*SE_Sys_HeartMax_Up*|*SE_Sys_MagicRecover*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, "Player", "*SE_Sys_HeartAlert*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, "Weapon_FishingRod|Weapon_Lure|Weapon_SinkingLure", "*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, "Animal_Fish_*", "*Bite*|*Hooking*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, "Weapon_Bottle_*", "*", 100 },
+    { HOS_PAD_SPEAKER_BOTH, "Item_*|Weapon_Range_*", "*", 100 },                             /* (what is held and shot with) */
+    { HOS_PAD_SPEAKER_ONLY, INTERFACE, "*SE_Sys_*|*SE_UI_*", 100 },                          /* (the menus) */
 };
 #define NROUTES ((int)(sizeof route_def / sizeof route_def[0]))
-
-static volatile int route_enabled = 1;
-static volatile int route_mode[S_COUNT];
-static volatile int route_ready;
 
 static int wildcard(const char *p, const char *s) {
     if (!*p) return !*s;
@@ -91,52 +77,6 @@ static int pat_match(const char *pat, const char *s) {
     return 0;
 }
 
-static int ini_int(const char *key, int otherwise) {
-    const char *path = hos_options_file();
-    if (!path || !*path) return otherwise;
-    FILE *f = fopen(path, "r");
-    if (!f) return otherwise;
-    char line[160];
-    const size_t kl = strlen(key);
-    int v = otherwise;
-    while (fgets(line, sizeof line, f)) {
-        if (strncmp(line, key, kl) || line[kl] != '=') continue;
-        const char *val = line + kl + 1;
-        if (val[0] == 't' || val[0] == 'T') v = 1;
-        else if (val[0] == 'f' || val[0] == 'F') v = 0;
-        else v = atoi(val);
-        break;
-    }
-    fclose(f);
-    return v;
-}
-
-void hos_ps5_routes_refresh(void) {
-    static int first = 1;
-    const char *e = getenv("HOS_PAD_SPEAKER");
-    int en = e && *e ? atoi(e) != 0 : ini_int("pad_speaker_enabled", 1);
-    route_enabled = en;
-    for (int i = 0; i < S_COUNT; i++) {
-        int v = ini_int(setting_key[i], setting_default[i]);
-        if (v < 0) v = 0;
-        if (v > 2) v = 2;
-        route_mode[i] = v;
-    }
-    if (first) {
-        first = 0;
-        char line[512];
-        int at = snprintf(line, sizeof line, "audio: controller speaker %s; rows:", en ? "on" : "off");
-        for (int i = 0; i < S_COUNT && at < 440; i++)
-            at += snprintf(line + at, sizeof line - (size_t)at, " %s=%d", setting_key[i] + 12, route_mode[i]);
-        hos_log("%s", line);
-    }
-}
-static void routes_init(void) {
-    if (__atomic_load_n(&route_ready, __ATOMIC_ACQUIRE)) return;
-    hos_ps5_routes_refresh();
-    __atomic_store_n(&route_ready, 1, __ATOMIC_RELEASE);
-}
-
 /* the route whose archive and asset patterns match (1 to NROUTES), regardless of its row's mode; 0 none */
 int hos_ps5_route_of(const char *archive, const char *asset) {
     for (int i = 0; i < NROUTES; i++)
@@ -148,10 +88,11 @@ int hos_ps5_route_wants(const char *archive) {
         if (pat_match(route_def[i].archive, archive)) return 1;
     return 0;
 }
+/* Where a route is heard now. The menu's Controller speaker: 1 as the table has it, 2 the TV plays all of them too */
 int hos_ps5_route_mode(int route) {
-    routes_init();
-    if (route < 1 || route > NROUTES || !route_enabled) return 0;
-    return route_mode[route_def[route - 1].setting];
+    if (route < 1 || route > NROUTES) return HOS_PAD_SPEAKER_OFF;
+    const int row = hos_pad_speaker_row();
+    return !row ? HOS_PAD_SPEAKER_OFF : row >= 2 ? HOS_PAD_SPEAKER_BOTH : route_def[route - 1].mode;
 }
 int hos_ps5_route_rumble(int route) {
     if (route < 1 || route > NROUTES) return 100;
@@ -241,7 +182,6 @@ static int as_on(void) { return !getenv("HOS_AUDIO_SOURCE") || env_on("HOS_AUDIO
 
 void hos_audio_source_load(void) {
     if (!as_on()) return;
-    routes_init();
     AudioSourceTable *table = (AudioSourceTable *)calloc(1, sizeof *table);
     if (!table) return;
     int files = 0, failed = 0, seen = 0, per[NROUTES + 1] = {0};
