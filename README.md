@@ -25,7 +25,7 @@
   <tr>
     <td><a href="#settings">Settings</a></td>
     <td><a href="#custom-implementations">Custom implementations</a></td>
-    <td><a href="#my-own-manual-fixes-and-tests">My own manual fixes and tests</a></td>
+    <td><a href="#my-own-manual-fixes-and-tests">Manual fixes and tests</a></td>
   </tr>
   <tr>
     <td><a href="#build-from-source">Build from source</a></td>
@@ -465,10 +465,10 @@ What was built for this port, for the base PS5, as it is now. Each part has an o
 
 ---
 
-## My own manual fixes and tests
+## Manual fixes and tests
 
-Everything here was found and confirmed by me playing on a base PS5 with a kernel log (klog) running: more than 150 logged runs.
-Each change was TESTED AND FIXED on its own, with a backup and an off switch, and the logs are the evidence.
+Everything here was found and confirmed by me (also including reports of community testing and contributions) playing on a base PS5 with a kernel log (klog) running: more than 1000 logged runs.
+Each change was TESTED AND FIXED on its own, with a backup and an off switch.
 These are the latest. The whole list, from the first black screen on, is in **[NOTES.md](NOTES.md#my-own-manual-fixes-and-tests)**.
 
 | Problem | What was seen | Cause | Fix |
