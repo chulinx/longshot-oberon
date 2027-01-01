@@ -35,14 +35,14 @@
 </table>
 
 > [!IMPORTANT]
-> **kstuff and ShadowMount (ShadowMountPlus) are mandatory.** Both must be running on the console, or the title does not start.
+> **kstuff and ShadowMount+ are mandatory.** Both must be running on the console, or the title does not start.
 
 ---
 
 ## Status and performance
 
 > [!NOTE]
-> **4.7.0: 1440p is the default, 4K holds 60, and the controller follows the hero.** The picture goes out at 1440p now, with the 3D at 90% and AMD FSR 4. At 4K, FSR 3.1 draws in FSR 4's place and the render scale finds its own level. HD rumble, light bar and triggers answer to what the hero does and holds. Textures shrink less on turns and come back sooner. Memory no longer goes with every hour of play, a loud note into the microphone no longer halves the frame rate, and frame generation to 120 costs less. Sony's QSSR can be tried as an upscaler, from your own library file: [purely experimental](#sony-qssr-experimental).
+> **4.7.0: 1440p is the default, 4K holds 60 + better haptics.** The picture goes out at 1440p now, with the 3D at 90% and AMD FSR 4. At 4K, FSR 3.1 draws in FSR 4's place and the render scale finds its own level. HD rumble, light bar and triggers answer to what the hero does and holds. Textures shrink less on turns and come back sooner. Memory no longer goes with every hour of play, a loud note into the microphone no longer halves the frame rate, and frame generation to 120 costs less. Sony's QSSR can be tried as an upscaler, from your own library file: [purely experimental](#sony-qssr-experimental).
 >
 > **Updating? Copy four files this time:** `eboot.bin`, `longshot_env.txt`, `longshot_options.ini` and `sce_sys/param.json` (into the `sce_sys` folder). The new values for sharper turns, the 1440p default and VRR are in the last three. The new `longshot_options.ini` also puts your own menu settings and button layout back to the defaults.
 >
