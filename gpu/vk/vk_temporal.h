@@ -26,6 +26,9 @@ bool temporal_env_chosen();
 bool temporal_scene_format(VkFormat format);
 bool temporal_colour_pair(VkFormat input, VkFormat output);
 bool temporal_wanted();       // (temporal_mode() != GAME)
+#ifdef __PROSPERO__
+bool fsr4_stands_back();      // (UHD1: FSR 4 chosen, and FSR 3.1 draws: too many lines for 60 a second)
+#endif
 /// The Upscaler row's Off (upscaler_rows.h OFF) with no engine running over it for this run (temporal_mode() is GAME): no
 /// upscaler at all. temporal_upscale then leaves the game's network out too and stretches its input to its output with a plain
 /// linear filter
@@ -158,6 +161,8 @@ struct TemporalFrame {
     /// (longshot) depth holds 1 - d (the engine's fsr_depth, where the projection puts the near plane at 0: FSR 3.1). Anything
     /// else that reads this frame's depth (frame generation, other passes) must look here, not assume the plain depth
     bool depth_reversed = false;
+    /// (UP47, upstream #4689) Engine should square output (max(c, 0)^2) when writing directly to the game's output target.
+    bool square_output = false;
 };
 /// An engine: plain functions, each called with the chain's lock held, on the recording thread
 struct TemporalEngine {
@@ -188,6 +193,8 @@ struct TemporalEngine {
     /// (longshot) An evaluation that fails is for that frame only (the network draws it, and the next frame starts a new
     /// history), not for good: FSR 3.1, whose constants come from the frame's stream
     bool retry = false;
+    /// (UP47, upstream #4689) Engine can write directly into the game's output storage view (skipping dlss_out.comp when unsharpened).
+    bool direct_output = false;
 };
 /// Runs f a few frames on, to free what work in flight may still use. Called by the engines with the chain's lock held
 void temporal_later(std::function<void()> f);

@@ -62,7 +62,8 @@ if not defined GAME (
 echo build: runs with --skip-hash-check ^(on by default since 3.0.0^): your game file is not hash checked. If the game
 echo        crashes or shows wrong pictures, check your dump first.
 "%PY%" -I -u "%HERE%\ps5\win_build.py" "%GAME%" --tools "%TOOLS%" --log "%HERE%\build.log" --skip-hash-check %REST%
-if errorlevel 1 goto :fail
+rem (2026-12-31, CRASH1: any code but 0; a crash's is negative, and "if errorlevel 1" took it for a build that ended well)
+if not "%ERRORLEVEL%"=="0" goto :fail
 echo.
 echo Done. The title folder is %HERE%\dist\PPSA93339 ^(build.log has the whole output^).
 echo.

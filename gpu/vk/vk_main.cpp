@@ -31,6 +31,7 @@ static_assert(mkwvk::kQueueGraphics == VK_QUEUE_GRAPHICS_BIT && mkwvk::kQueueCom
 #include "auto_settings.h"
 #include "vk_dlss.h"
 #include "vk_fsr4.h"
+#include "vk_qssr.h"   // (QSR1)
 #include "vk_xess.h"
 #include "vk_reflex.h"
 #include "vk_antilag.h"
@@ -1005,7 +1006,11 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     }
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = dev.surface;
+#ifdef __PROSPERO__
+    ci.minImageCount = std::max(caps.minImageCount, 5u);   // (UP47, FG120F: 5 buffers give 2 full 60 Hz vblanks of rotation at 120 fps)
+#else
     ci.minImageCount = std::max(caps.minImageCount, 4u);   // (longshot: mailbox with frame interpolation: an image always free)
+#endif
     // (longshot) A fixed frame generation multiplier's set is presented ahead (vk_framegen.cpp present_ahead_wanted): each
     // of its frames holds an image from the copy to its present, so the set needs as many spare images as it has frames. 3x
     // and 4x ask for that many over the surface's least (an NVIDIA surface: 5 and 6 images); a set the chain cannot hold is
@@ -1532,6 +1537,7 @@ bool started_up() {
         std::_Exit(5);
     }
     fsr4_probe();
+    qssr_probe();   // (QSR1)
 #endif
     driver_cache_log("at the start");
     if (prepare_only()) {
@@ -1994,10 +2000,20 @@ namespace mkwvk {
 int display_refresh_mhz() {
     static std::atomic<int> cached{0};
     static std::atomic<int64_t> asked_at{0};
+#ifdef __PROSPERO__
+    static std::atomic<int> last_fg_key{-1};
+    const int fg_key = (opts.framegen_120 ? 1 : 0) | ((opts.framegen >= 2 ? 1 : 0) << 1) | ((opts.fps_cap == 0 ? 1 : 0) << 2);
+#endif
     const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const int64_t last = asked_at.load(std::memory_order_relaxed);
+#ifdef __PROSPERO__
+    if (last && now - last < 1000 && last_fg_key.load(std::memory_order_relaxed) == fg_key)
+        return cached.load(std::memory_order_relaxed);
+    last_fg_key.store(fg_key, std::memory_order_relaxed);
+#else
     if (last && now - last < 1000) return cached.load(std::memory_order_relaxed);
+#endif
     asked_at.store(now, std::memory_order_relaxed);
     int mhz = 0;
 #ifdef _WIN32
@@ -2016,8 +2032,12 @@ int display_refresh_mhz() {
     if (w && w->version >= 2 && w->refresh_mhz) mhz = w->refresh_mhz(w->window);
 #endif
 #ifdef __PROSPERO__
-    // (2026-12-24, FG120: with the menu's row on and the game at 60, the output's own rate, which its made frames can fill)
-    if (opts.framegen_120 && opts.framegen >= 2 && opts.fps_cap == 0) mhz = framegen_120_test() ? 119880 : std::max(mhz, hos_sdl_output_mhz());
+    // (2026-12-24, FG120; UP47, FG120F) With the menu's row on and the game at 60, generate and push 120 fps regardless
+    // of whether the TV offers 120 Hz (RX_VK_FG120_FORCE=0 restores requiring a 120 Hz display output).
+    static const bool fg120_force = !getenv("RX_VK_FG120_FORCE") || atoi(getenv("RX_VK_FG120_FORCE")) != 0;
+    if (opts.framegen_120 && opts.framegen >= 2 && opts.fps_cap == 0)
+        mhz = (fg120_force || framegen_120_test()) ? std::max(119880, std::max(mhz, hos_sdl_output_mhz()))
+                                                   : std::max(mhz, hos_sdl_output_mhz());
 #endif
     cached.store(mhz, std::memory_order_relaxed);
     return mhz;

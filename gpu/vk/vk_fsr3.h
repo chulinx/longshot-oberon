@@ -33,6 +33,10 @@ struct Inputs {
     /// The reactive mask, or null for none: R8 at the render size, 0..1, how much of the pixel was blended over the scene
     /// without depth or motion of its own (vk_reactive.h)
     VkImageView reactive = VK_NULL_HANDLE;
+    /// (UP47, upstream #4689) Optional external output storage view at upscale_width x upscale_height; null uses internal output.
+    VkImageView output = VK_NULL_HANDLE;
+    /// (UP47, upstream #4689) Fuse max(c, 0)^2 output linearization into the accumulate pass (kSquareOutput spec constant).
+    bool square_output = false;
     uint32_t render_width = 0, render_height = 0;
     uint32_t upscale_width = 0, upscale_height = 0;
     float jitter[2]{};

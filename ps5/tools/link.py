@@ -85,6 +85,23 @@ def main():
         o = os.path.join(obj, library + "_stub.o")
         run(cc(["-std=c11", "-O2", "-fPIC", "-c", source, "-o", o]))
         run(prospero_lld(["--shared", "-soname", library + ".prx", "-o", os.path.join(stubs, library + ".so"), o]))
+    # (VRR2) The console's VideoOut library with the two calls the SDK's stub of it does not name (the variable refresh): as link.sh
+    vo_syms = {"sceVideoOutVrrUnpegFromFixedRate", "sceVideoOutVrrPegToFixedRate"}
+    r_vo = subprocess.run([nm, "-D", "--defined-only", os.path.join(sdk, "target", "lib", "libSceVideoOut.so")],
+                          capture_output=True, text=True)
+    for line in r_vo.stdout.splitlines():
+        parts = line.split()
+        if parts:
+            sym = parts[-1]
+            if sym and (sym[0].isalpha() or sym[0] == "_") and all(c.isalnum() or c == "_" for c in sym):
+                vo_syms.add(sym)
+    vo_c = os.path.join(obj, "libSceVideoOut_stub.c")
+    vo_o = os.path.join(obj, "libSceVideoOut_stub.o")
+    with open(vo_c, "w", newline="\n") as f:
+        for sym in sorted(vo_syms, key=str.encode):
+            f.write("void %s(void) {}\n" % sym)
+    run(cc(["-std=c11", "-O2", "-fPIC", "-c", vo_c, "-o", vo_o]))
+    run(prospero_lld(["--shared", "-soname", "libSceVideoOut.sprx", "-o", os.path.join(stubs, "libSceVideoOut.so"), vo_o]))
     heapwrap = os.path.join(work, "link", "heapwrap")
     run([ar, "x", os.path.join(sdk, "target", "lib", "libps5platform.a"), "heap_wrap.o"], cwd=heapwrap)
     redefs = []
@@ -110,6 +127,8 @@ def main():
     flags.append("--wrap=radv_ps5_memory_free")   # (DF1: host/ps5/win32_ps5.c)
     flags += ["--wrap=radv_ps5_queue_poll", "--wrap=radv_ps5_queue_wait_seq"]   # (SEQ1: host/ps5/win32_ps5.c)
     flags += ["--wrap=sceVideoOutOpen", "--wrap=sceVideoOutSetBufferAttribute2", "--wrap=sceVideoOutRegisterBuffers2"]   # (HDR1: host/ps5/hdr_ps5.c)
+    flags += ["--wrap=sceVideoOutSubmitFlip", "--wrap=sceVideoOutConfigureOutput",
+              "--wrap=sceVideoOutWaitVblank"]   # (FG120F, VRR2: host/ps5/present_ps5.c)
     for name in ("malloc", "calloc", "realloc", "free", "posix_memalign", "aligned_alloc", "memalign", "malloc_usable_size",
                  "reallocf", "reallocarray", "getline", "getdelim"):
         flags.append("--wrap=" + name)
@@ -167,7 +186,7 @@ def main():
              os.path.join(ffmpeg, "lib", "libavutil.a"), os.path.join(ffmpeg, "lib", "libdav1d.a"),
              os.path.join(deps, "zstd", "lib", "libzstd.a"),
              os.path.join(stubs, "libSceAgc.so"), os.path.join(stubs, "libSceAgcDriver.so"),
-             os.path.join(stubs, "libSceAudioIn.so")] + inputs + ["--as-needed"] + sos
+             os.path.join(stubs, "libSceAudioIn.so"), os.path.join(stubs, "libSceVideoOut.so")] + inputs + ["--as-needed"] + sos
         # (a response file: the command is past what Windows takes on one line)
         rsp = os.path.join(work, "link", "link.rsp")
         cmd = prospero_lld(args)
@@ -181,7 +200,7 @@ def main():
     link(extra)
     exported = set()
     for library in sos + [os.path.join(stubs, "libSceAgc.so"), os.path.join(stubs, "libSceAgcDriver.so"),
-                          os.path.join(stubs, "libSceAudioIn.so")]:
+                          os.path.join(stubs, "libSceAudioIn.so"), os.path.join(stubs, "libSceVideoOut.so")]:
         if os.path.basename(library) in ("libkernel_sys.so", "libScePosixForWebKit.so"):
             continue
         r = subprocess.run([nm, "-D", "--defined-only", library], capture_output=True, text=True)
@@ -225,6 +244,7 @@ def main():
     new = os.path.join(work, "eboot.elf.new")
     run([tool, "link", "--in", elf, "--out", new, "--stub-dir", lib, "--stub", os.path.join(stubs, "libSceAgc.so"),
          "--stub", os.path.join(stubs, "libSceAgcDriver.so"), "--stub", os.path.join(stubs, "libSceAudioIn.so"),
+         "--stub", os.path.join(stubs, "libSceVideoOut.so"),
          "--module-sdk", "0x02000009", "--companion-sdk", "0x08050001",
          "--file-name", "eboot.elf"])
     title_id = json.load(open(param))["titleId"]

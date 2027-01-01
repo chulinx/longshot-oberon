@@ -17,7 +17,7 @@ inline bool psychov35_compatibility(int setting) { return setting != 0; }
 /// with a plain linear filter (vk_temporal.cpp temporal_off: the fastest, and the roughest picture), then Intel XeSS Super
 /// Resolution and its Native AA (Intel's libxess.dll beside the game, Windows only: gpu/vk/vk_xess.cpp). The saved values keep
 /// their meaning: each came after the ones before, so a saved 1 or 2 is still DLSS or DLAA, a saved 3 FSR 3.1 and a saved 6 Off
-enum { GAME = 0, DLSS = 1, DLAA = 2, FSR3 = 3, FSR4 = 4, FSR4_AA = 5, OFF = 6, XESS = 7, XESS_AA = 8, kUpscalers = 9 };
+enum { GAME = 0, DLSS = 1, DLAA = 2, FSR3 = 3, FSR4 = 4, FSR4_AA = 5, OFF = 6, XESS = 7, XESS_AA = 8, QSSR = 9, kUpscalers = 10 };   // (QSSR: Sony's, on the console alone, vk_qssr.cpp, QSR1)
 /// One bit per upscaler that can run here (1 << GAME and 1 << OFF always: the menu's upscalers_available()): what the row
 /// steps through
 inline unsigned bit(int upscaler) { return 1u << upscaler; }
@@ -33,7 +33,7 @@ inline bool is_xess(int upscaler) { return upscaler == XESS || upscaler == XESS_
 /// The engines that take Native PsychoV35's RGBA16F scene unless RX_VK_PSYCHOV35_DLSS=0 (vk_temporal.cpp temporal_scene_format):
 /// those the frame chain gives linear light in HDR: DLSS / DLAA, FSR 4 / its native AA, XeSS / its Native AA and FSR 3.1 on the
 /// shared chain. FSR 3.1's legacy own-input route is not a chain mode; the game's network and Off are separate paths.
-inline bool takes_psychov35(int upscaler) { return is_dlss(upscaler) || is_fsr4(upscaler) || is_xess(upscaler) || upscaler == FSR3; }
+inline bool takes_psychov35(int upscaler) { return is_dlss(upscaler) || is_fsr4(upscaler) || is_xess(upscaler) || upscaler == FSR3 || upscaler == QSSR; }
 /// The 3D drawn at full size, the upscaler anti-aliasing alone (DLAA, FSR 4's native AA, XeSS's Native AA): the Render
 /// resolution row does not apply
 inline bool full_scale(int upscaler) { return upscaler == DLAA || upscaler == FSR4_AA || upscaler == XESS_AA; }
@@ -41,7 +41,7 @@ inline bool full_scale(int upscaler) { return upscaler == DLAA || upscaler == FS
 /// Performance 2x (50%) and Ultra Performance 3x (33%) per axis, AMD's own ratios too. Intel XeSS takes the same stops: each
 /// runs under the XeSS preset whose range holds it (xess_rules.h preset_for: its presets take any size from their ratio, 1.3x
 /// to 3x, up to the output)
-inline bool scales_by_mode(int upscaler) { return upscaler == DLSS || upscaler == FSR3 || upscaler == FSR4 || upscaler == XESS; }
+inline bool scales_by_mode(int upscaler) { return upscaler == DLSS || upscaler == FSR3 || upscaler == FSR4 || upscaler == XESS || upscaler == QSSR; }
 
 /// opts.resolution: 0 Auto (the game's dynamic resolution), else a share of the output in percent. 1 to 4 are the values from
 /// before (100, 75, 67, 50: saved options keep their meaning); 5 and 6 came with DLSS's Balanced and Ultra Performance. Each

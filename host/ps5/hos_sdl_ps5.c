@@ -355,10 +355,11 @@ int hos_sdl_pads_list(int32_t *ids, int *opens, int max) {
 void *hos_sdl_pad_open(int what) { (void)what; return &pad_token; }
 void hos_sdl_pad_close(void *pad) { (void)pad; }
 int hos_sdl_pad_connected(void *pad) { (void)pad; return (pad_players() & 1) != 0; }
-/* (HAP1: pad_feel.c) */
+/* (HAP1 / HAP2: pad_feel.c) */
 void hos_ps5_feel_poll(void);
+void hos_ps5_feel_input(const struct pad *p);
 int hos_ps5_feel_plays(void);
-void hos_sdl_pads_update(void) { pad_poll(&pad_now), hos_ps5_feel_poll(); }
+void hos_sdl_pads_update(void) { pad_poll(&pad_now), hos_ps5_feel_input(&pad_now), hos_ps5_feel_poll(); }
 int hos_sdl_pad_button(void *pad, int button) {
     (void)pad;
     /* SOUTH EAST WEST NORTH BACK GUIDE START LSTICK RSTICK LSHOULDER RSHOULDER UP DOWN LEFT RIGHT: the touch pad's click

@@ -10,8 +10,7 @@
    (0x80290003), and the same buffers are registered as SDR ones here at once, so the title always has a picture (hos_ps5_hdr_took says which it was).
    One kind for a run: the driver keeps a size's buffers registered as they were first, so HDR on or off goes in at the next start.
 
-   The format's code and the param.json attribute are KrisEnigma's (PS5_Mesa, branch hdr10), the display's answer punktfunk's (client-ps5, docs/NOTES.md),
-   both as Longshot Trinity carries them (ps5/mesa-patches/0001-videoout-hdr10.patch).
+   The format's code and the param.json attribute are KrisEnigma's (PS5_Mesa, branch hdr10), the display's answer punktfunk's (client-ps5, docs/NOTES.md).
 
    HOS_PS5_HDR=0: never asked for, whatever the menu says. */
 #include <fcntl.h>

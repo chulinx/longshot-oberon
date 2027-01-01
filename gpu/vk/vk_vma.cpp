@@ -582,8 +582,8 @@ static uint64_t ps5_render_budget(uint64_t own) {
     // 1056-1326 MB (16,360 evictions + 11 compactions) and tripped pool_pressure=2 ("VRAM critical: given back", destroying
     // 5,926 pooled render targets) while PS5 still had 1,167-1,585 MiB free direct RAM. 3072 MB lets RX_VK_VRAM_MB=1536
     // work while PS5's real direct-memory guards (HOS_PS5_TEX_RESERVE_MB=768 / HOS_PS5_MEM_LOW_MB=384) remain authoritative.)
-    static const uint64_t cap = (getenv("HOS_PS5_RENDER_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RENDER_MB")) : 3072) << 20;
-    static const uint64_t reserve = (getenv("HOS_PS5_RESERVE_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RESERVE_MB")) : 2048) << 20;
+    static const uint64_t cap = (getenv("HOS_PS5_RENDER_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RENDER_MB")) : 3584) << 20;
+    static const uint64_t reserve = (getenv("HOS_PS5_RESERVE_MB") ? (uint64_t)atoi(getenv("HOS_PS5_RESERVE_MB")) : 1280) << 20;
     const uint64_t free_now = hos_ps5_direct_free();
     const uint64_t room = own + (free_now > reserve ? free_now - reserve : 0);
     return std::min(cap, room);

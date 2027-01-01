@@ -16,5 +16,6 @@ int hos_pad_speaker_headphones_all(void);                  /* 0 on PS5 (the cons
 void hos_pad_speaker_write_stereo(const int16_t *pcm, int frames, int channels);
 void hos_pad_speaker_quiet_seen(int percent);
 int hos_pad_speaker_rumble_percent(void);
+void hos_pad_speaker_add_accent(const float *mono, int frames); /* optional low-priority tactile accent (dry-fire, nock, ring) */
 void hos_pad_speaker_shutdown(void);
 int hos_pad_speaker_row(void);                             /* the menu's Controller speaker: 0 off, 1 the controller, 2 the TV too */

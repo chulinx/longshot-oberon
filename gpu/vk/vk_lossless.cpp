@@ -38,7 +38,9 @@
 #include "shaders/fg_guide_mark_lean_comp_spv.h"
 #include "shaders/fg_guide_spread_comp_spv.h"
 #include "shaders/fg_guide_weight_comp_spv.h"
+#include "shaders/fg_guide_weight_field_comp_spv.h"
 #include "shaders/fg_guide_apply_comp_spv.h"
+#include "shaders/fg_guide_apply_field_comp_spv.h"
 #include "shaders/fg_guide_keep_comp_spv.h"
 #include "shaders/fg_swing_keep_comp_spv.h"
 #include "shaders/fg_swing_made_comp_spv.h"
@@ -155,6 +157,7 @@ enum { kFigures, kGrow, kGround, kFill, kMark, kSpread, kWeight, kApply, kKeep, 
 Program guide_programs[kGuidePasses];
 bool guide_made = false;                  // (false: the made frame is left as it is)
 bool guide_lean = false;                  // (LEAN1: its grow pass goes by lines)
+bool guide_field = false;                 // (LEAN3: its weight pass leaves what is halfway behind for the apply pass)
 Program swing_programs[4];                // (LSG5: fg_swing.comp's: now, then, made, keep)
 bool swing_made = false;
 enum { kSampBlack, kSampWhite, kSampEdge, kSamplers };
@@ -285,11 +288,13 @@ bool adopt(std::vector<uint32_t>& code, const Shape& want, std::string& entry, s
 }
 
 constexpr uint32_t kDepthThen = 9;   // (fg_guide.comp's binding for the frame before's depth: LSG4)
+constexpr uint32_t kFieldRead = 10;  // (and for what the weight pass found halfway: LEAN3)
 bool make_program(Program& out, const uint32_t* code, size_t bytes, const char* entry, const std::vector<VkDescriptorType>& types,
-                  uint32_t push_bytes, bool depth_then = false) {
+                  uint32_t push_bytes, bool depth_then = false, bool field_read = false) {
     std::vector<VkDescriptorSetLayoutBinding> bindings;
     for (VkDescriptorType t : types) bindings.push_back({(uint32_t)bindings.size(), t, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
     if (depth_then) bindings.push_back({kDepthThen, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    if (field_read) bindings.push_back({kFieldRead, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
     VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     si.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     si.bindingCount = (uint32_t)bindings.size(), si.pBindings = bindings.data();
@@ -486,9 +491,16 @@ bool load_helpers(const std::string& from, size_t file_bytes, size_t made, const
                  make_program(guide_programs[kFill], fill.code, fill.size, "main", {I, S}, sizeof(GuidePush)) &&
                  make_program(guide_programs[kMark], mark.code, mark.size, "main", {I, I, S, S, S, S, S}, sizeof(GuidePush), true) &&
                  make_program(guide_programs[kSpread], BUILTIN_SPV_ARGS(FG_GUIDE_SPREAD_COMP_SPV), "main", {I, S}, sizeof(GuidePush)) &&
-                 make_program(guide_programs[kWeight], BUILTIN_SPV_ARGS(FG_GUIDE_WEIGHT_COMP_SPV), "main", {I, I, S, S, S, S, S, I}, sizeof(GuidePush), true) &&
-                 make_program(guide_programs[kApply], BUILTIN_SPV_ARGS(FG_GUIDE_APPLY_COMP_SPV), "main", {I, I, S, S, S, S, S, S, I}, sizeof(GuidePush), true) &&
                  make_program(guide_programs[kKeep], BUILTIN_SPV_ARGS(FG_GUIDE_KEEP_COMP_SPV), "main", {I, S}, sizeof(GuidePush));
+    // (2026-12-31, LEAN3) The weight pass's motion halfway, kept for the apply pass, which worked it out again for each full size pixel: what made the guide
+    // too dear for 60 -> 120 above 1080p. RX_VK_FG_LEAN3=0: as before
+    const char* field = getenv("RX_VK_FG_LEAN3");
+    guide_field = guide_made && guide_lean && (!field || atoi(field) != 0) &&
+                  make_program(guide_programs[kWeight], BUILTIN_SPV_ARGS(FG_GUIDE_WEIGHT_FIELD_COMP_SPV), "main", {I, I, S, S, S, S, S, I, I}, sizeof(GuidePush), true) &&
+                  make_program(guide_programs[kApply], BUILTIN_SPV_ARGS(FG_GUIDE_APPLY_FIELD_COMP_SPV), "main", {I, I, S, S, S, S, S, S, I}, sizeof(GuidePush), true, true);
+    guide_made = guide_made && (guide_field ||
+                 (make_program(guide_programs[kWeight], BUILTIN_SPV_ARGS(FG_GUIDE_WEIGHT_COMP_SPV), "main", {I, I, S, S, S, S, S, I}, sizeof(GuidePush), true) &&
+                  make_program(guide_programs[kApply], BUILTIN_SPV_ARGS(FG_GUIDE_APPLY_COMP_SPV), "main", {I, I, S, S, S, S, S, S, I}, sizeof(GuidePush), true)));
     swing_made = make_program(swing_programs[0], BUILTIN_SPV_ARGS(FG_SWING_NOW_COMP_SPV), "main", {I, S, S, S, I}, sizeof(SwingPush)) &&
                  make_program(swing_programs[1], BUILTIN_SPV_ARGS(FG_SWING_THEN_COMP_SPV), "main", {I, S}, sizeof(SwingPush)) &&
                  make_program(swing_programs[2], BUILTIN_SPV_ARGS(FG_SWING_MADE_COMP_SPV), "main", {I, S, S, S, S, S, I, I, I}, sizeof(SwingPush)) &&
@@ -980,10 +992,17 @@ void record(VkCommandBuffer cmd, const Inputs& in, bool features, const VkDescri
 }
 
 /// RX_VK_LOSSLESS_GUIDE: 0 off (Lossless Scaling's frame as it is); 1 (default) the still world and the figures held to the game's
-/// own motion where the pictures alone go wrong (fg_guide.comp); 2 the same, with what it did shown in green, blue and red
+/// own motion where the pictures alone go wrong (fg_guide.comp); 2 the same, with what it did shown in green, blue and red.
+/// (2026-12-31, LEAN3) At every size and rate. For its 2.0 ms at 2560x1440 it was left out between the game's 60 above 1080p for a while: what turns past
+/// the hero doubled again, and with it went fast turns (LSG5) and the depth both need. It costs about half as much now.
+/// RX_VK_FG120_LOSSLESS_GUIDE=0: left out there (fast turns stay)
 int guide_mode() {
     static const int mode = getenv("RX_VK_LOSSLESS_GUIDE") ? std::clamp(atoi(getenv("RX_VK_LOSSLESS_GUIDE")), 0, 2) : 1;
     return mode;
+}
+int guide_mode_for(uint32_t height) {
+    static const bool not_fast = !getenv("RX_VK_LOSSLESS_GUIDE") && getenv("RX_VK_FG120_LOSSLESS_GUIDE") && atoi(getenv("RX_VK_FG120_LOSSLESS_GUIDE")) == 0;
+    return not_fast && height > 1080 && framegen_fast() ? 0 : guide_mode();
 }
 /// (2026-12-21, JL1) RX_VK_LOSSLESS_TRUST=0: as before. Close to the camera the game fades out what would fill the screen (the hero when the
 /// camera is at his head, the walls of a hole he crawls through) and still writes it into its depth and motion: the guide moved the
@@ -1060,13 +1079,14 @@ void keep_depth(VkCommandBuffer cmd, const Inputs& in) {
     chain.depth_of = in.sequence, chain.depth_marked = marked;
 }
 bool guide(VkCommandBuffer cmd, const Inputs& in) {
-    if (!guide_mode() || !guide_made || !in.depth || !in.motion || !in.reproject || !in.render_width || !in.render_height) return false;
+    const int gmode = guide_mode_for(in.height);
+    if (!gmode || !guide_made || !in.depth || !in.motion || !in.reproject || !in.render_width || !in.render_height) return false;
     GprofSpan span(cmd, "lossless guide");
     GuidePush push{};
     std::memcpy(push.reproject, in.reproject, sizeof push.reproject);
     push.jitter[0] = in.clip_jitter[0], push.jitter[1] = in.clip_jitter[1];
     push.size[0] = (int32_t)in.width, push.size[1] = (int32_t)in.height;
-    push.render[0] = (int32_t)in.render_width, push.render[1] = (int32_t)in.render_height, push.mode = guide_mode();
+    push.render[0] = (int32_t)in.render_width, push.render[1] = (int32_t)in.render_height, push.mode = gmode;
     const bool then = chain.depth_then.image && chain.depth_of + 1 == in.sequence;
     push.more = !lsg4() ? 0 : then ? 2 : 1;
     push.trust = trust_check() ? 1 : 0;
@@ -1079,8 +1099,8 @@ bool guide(VkCommandBuffer cmd, const Inputs& in) {
         bool storage = false;   // (else sampled)
     };
     const auto pass = [&](int which, std::initializer_list<View> views, uint32_t w, uint32_t h, int turn = 0) {
-        VkDescriptorImageInfo info[10];
-        VkWriteDescriptorSet write[10];
+        VkDescriptorImageInfo info[11];
+        VkWriteDescriptorSet write[11];
         uint32_t n = 0;
         for (const View& v : views) {
             info[n] = {v.storage ? VK_NULL_HANDLE : samplers[kSampEdge], v.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1094,6 +1114,13 @@ bool guide(VkCommandBuffer cmd, const Inputs& in) {
             write[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             write[n].dstBinding = kDepthThen, write[n].descriptorCount = 1, write[n].pImageInfo = &info[n];
             write[n].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            n++;
+        }
+        if (which == kApply && guide_field) {   // (LEAN3)
+            info[n] = {VK_NULL_HANDLE, chain.outlines[1].view, VK_IMAGE_LAYOUT_GENERAL};
+            write[n] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            write[n].dstBinding = kFieldRead, write[n].descriptorCount = 1, write[n].pImageInfo = &info[n];
+            write[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             n++;
         }
         push.turn = turn;
@@ -1119,7 +1146,10 @@ bool guide(VkCommandBuffer cmd, const Inputs& in) {
     pass(kFill, {{chain.spread.view, true}, {chain.marks.view}}, tw, th);
     pass(kMark, {{chain.marks.view, true}, outlines, depth, motion, before, now, {chain.spread.view}}, tw, th);
     pass(kSpread, {{chain.spread.view, true}, {chain.marks.view}}, tw, th);
-    pass(kWeight, {{chain.weight.view, true}, outlines, depth, motion, before, now, {chain.spread.view}, {in.made, true}}, hw, hh);
+    if (guide_field)   // (LEAN3: into the outlines' second picture, free again once they have grown)
+        pass(kWeight, {{chain.weight.view, true}, outlines, depth, motion, before, now, {chain.spread.view}, {in.made, true}, other}, hw, hh);
+    else
+        pass(kWeight, {{chain.weight.view, true}, outlines, depth, motion, before, now, {chain.spread.view}, {in.made, true}}, hw, hh);
     pass(kApply, {{in.made, true}, outlines, depth, motion, before, now, {chain.spread.view}, {chain.weight.view}, middles}, in.width, in.height);
     return true;
 }

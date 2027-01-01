@@ -3,6 +3,24 @@
 People who reported, suggested or contributed changes to Longshot Oberon, by release. The upstream projects this port
 builds on are credited in the README.
 
+## 4.7.0
+
+| Contributor | Contribution |
+| --- | --- |
+| [@chulinx](https://github.com/chulinx) | Found that the game's own microphone filters fill a core while a loud note lasts, and wrote the vectorized fix ours is based on (#84, `MIC1`) |
+| [@cualquiercosa327](https://github.com/cualquiercosa327), [@Master-Leee](https://github.com/Master-Leee) | Suggested RenHDrum and Pulse of Time for the DualSense (#21, #55). 4.6.0 had a first part of it, 4.7.0 has the rest |
+
+Original upstream projects credited for 4.7.0 features:
+
+| Project | Credit |
+| --- | --- |
+| [Longshot](https://git.magicbean.dev/MagicBeanDev/Longshot) (MagicBeanDev) | The draw-box pass merging (#4864), FSR 3.1's faster passes (#4673, #4674, #4689), the sun shadows' jitter bias (#4434), event and copy tuning (#4578, #4854), the anti-aliasing choice (#4871), the write history's fix (#3679), FSR 3.1's images kept between render scales (#3096) and the growing object table (#2907) |
+| [RenHDrum](https://github.com/trzz1214/RenHDrum) v0.8.1 (Three-Dola, MIT) | The vibration's tones, the motors' stand-in and the triggers' kicks (`host/ps5/renhdrum_ps5.c`) |
+| [Pulse of Time](https://github.com/Balemuni/pulse-of-time) (Balemuni, GPL-3.0) | What the hero does, felt in the hands, the triggers and the light bar (`host/ps5/pulse_of_time.c`, `host/ps5/pulse_fx.c`) |
+| [client-ps5](https://github.com/punktfunk/client-ps5) (punktfunk, MIT or Apache-2.0), [ProsperoLight](https://github.com/BlackBearRevived/ProsperoLight) (BlackBearRevived, GPL-3.0), [PS5_Mesa #5](https://github.com/mihawk-99/PS5_Mesa/pull/5) (bizkut, MIT) | VRR: the console's two calls and the wait between refreshes, the flip at the next line, and that an idle variable link runs at 48 Hz (`host/ps5/vrr_timing.h`, `host/ps5/present_ps5.c`) |
+| [qssr-bridge](https://github.com/mtp-24/qssr-bridge) ([@mtp-24](https://github.com/mtp-24), GPL-3.0) | Showed that Sony's QSSR library runs on a base PS5, and what its functions take (`host/ps5/qssr.c`, written anew; experimental) |
+| [VI.QSSR](https://github.com/Clippy95/VI.QSSR) ([@Clippy95](https://github.com/Clippy95), GPL-3.0) | The same from another game, and the build of the library that ours was tried with |
+
 ## 4.6.0
 
 | Contributor | Contribution |

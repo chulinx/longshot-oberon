@@ -30,6 +30,7 @@ vk_ngx_msvc_rt.cpp
 vk_predict.cpp
 vk_progcache.cpp
 vk_programs.cpp
+vk_qssr.cpp
 vk_reactive.cpp
 vk_reflex.cpp
 vk_replay.cpp

@@ -669,6 +669,11 @@ uint32_t memory_generation();
 /// 1: a page of [guest, guest + size) was written after generation gen; 0: none was
 bool memory_written_since(uint64_t guest, uint64_t size, uint32_t gen);
 void memory_stamp(uint64_t guest, uint64_t size);   // a write the watch does not see (GPU writes, host writes)
+/// (UP47, upstream #4864) guest memory the GPU writes after `value` on the recordings' timeline or never gives back;
+/// the GPU's completed value; whether the GPU reads the range from a mirror
+bool memory_gpu_wrote_after(uint64_t guest, uint64_t size, uint64_t value);
+uint64_t memory_gpu_done();
+bool memory_mirrored(uint64_t guest, uint64_t size);
 /// The page runs of [guest, guest + size) written after gen, as byte ranges from guest (appended to out)
 void memory_written_runs(uint64_t guest, uint64_t size, uint32_t gen, std::vector<std::pair<uint64_t, uint64_t>>& out);
 uint64_t memory_pages_collected();                  // (statistics)
@@ -746,6 +751,10 @@ int shot_ask_next(const char* path, void (*done)(void* ctx, int64_t present, int
 bool create_swapchain(uint32_t width, uint32_t height);
 #ifdef __PROSPERO__
 int hdr_sdr_why();   // (vk_main.cpp, HDR1: why the picture is SDR with HDR on: 0 it is not; 1 HOS_PS5_HDR=0, 2 param.json, 3 the display, 4 the console refused)
+/// (VRR2, vk_replay.cpp) Whether a variable refresh is asked for, or why not, and what came of it (enum hos_vrr_state, looked at once a second)
+enum class VrrAsk : int { Yes, Off, OffByEnv, MadeFrames, Cap30 };
+VrrAsk vrr_ask();
+extern std::atomic<int> vrr_now;
 #endif
 void present_thread_drain();   // (vk_replay.cpp: the presenter thread's present made, RX_VK_PRESENT_THREAD)
 int swapchain_framegen();   // (vk_main.cpp: frame generation's fixed multiplier as the swapchain is made for it, 0 none)

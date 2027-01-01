@@ -1,13 +1,13 @@
-# Longshot Oberon 4.6.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
-# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 4.6.0: the ones
+# Longshot Oberon 4.7.0: longshot_env.txt. One NAME=value per line, # for comments. Copy this file into the title folder on
+# the console as longshot_env.txt (replace the old one). Every line here is set the way it was tested for 4.7.0: the ones
 # you can change to taste are marked "yours", the rest are tested values (some of them differ from the code's own default,
 # so keep them in the file even if they look like defaults).
 
-# ==== PROFILE: docked 1080p, native 60 fps (default shipped profile) ====
+# ==== PROFILE: docked 1440p, native 60 fps (default shipped profile) ====
 # The game runs at its own 60: RX_VK_TURBO=1 (below), with Frame generation Off and Game frame rate cap Unlocked in the
 # menu (longshot_options.ini ships frame_generation=0, frame_rate_cap=0). Frame generation to 60 (from a locked 30) or to
 # 120 is still available from the in-game menu.
-# Output resolution (1920x1080 default, HDMI mode follows on restart) and Render scale (0.90 default, 1.00..0.35 in
+# Output resolution (2560x1440 default, HDMI mode follows on restart) and Render scale (0.90 default, 1.00..0.35 in
 # 0.05 steps, live in real time) are controlled from the in-game menu and saved in longshot_options.ini.
 HOS_HANDHELD=0
 
@@ -105,12 +105,12 @@ HOS_OCB_PRELOAD=0
 RX_VK_ZONE_LOAD=1
 RX_VK_RESTORE_ROOM_MB=832
 RX_VK_RESTORE_N=4
-# a sudden turn: past 24 MB of new textures in a frame the rest come in small (256) and full size a moment later. Twice what it was (12, 128, 30 and 8):
-# a texture's levels are now made in one go on the GPU, for a fraction of the time. Hitches on quick turns that weren't there before: put those back
-RX_VK_TEX_FIRST_SMALL_MB=24
-RX_VK_TEX_FIRST_SMALL_CAP=256
-RX_VK_TEX_FIRST_SMALL_CALM=6
-RX_VK_TEX_FIRST_SMALL_PATIENCE=20
+# a sudden turn: past 32 MB of new textures in a frame the rest come in at 512 px first (4x sharper than 256 px while
+# keeping turn decode cost tiny) and sharpen to full size smoothly a few frames later. Hitches on quick turns: lower to 24 / 256
+RX_VK_TEX_FIRST_SMALL_MB=32
+RX_VK_TEX_FIRST_SMALL_CAP=512
+RX_VK_TEX_FIRST_SMALL_CALM=4
+RX_VK_TEX_FIRST_SMALL_PATIENCE=12
 RX_VK_TEX_FIRST_SMALL_BACK_MB=16
 # full-res 1365x1365 overworld terrain arrays (max 1536 on PS5; set to 1024 to save ~237 MB)
 RX_VK_TEX_MAX_DIM=1536
@@ -223,5 +223,34 @@ RX_VK_TURBO=1
 #HOS_PS5_SEQ=0              # how far the GPU is counted by the driver itself, as before (flashes, judder and crashes can come back)
 #HOS_PS5_ROOM_WALK=0        # whoever asks for the free memory counts it, the render thread too
 #HOS_PS5_ROOM_COUNT=0       # the free memory as last counted, without what was taken since (with HOS_PS5_GUARD2=0: as in 4.5.0)
-#HOS_PAD_SPEAKER=0          # nothing from the controller's speaker, whatever the menu says (HOS_PAD_SPEAKER_SYNC=-60: the TV's copy of a sound held back for a slow TV, in ms)
-#HOS_PS5_HD_RUMBLE=0        # the controller's two motors, whatever the menu says (HOS_PS5_LIGHT=0, HOS_PS5_TRIGGERS=0: the same for the light bar and the triggers)
+#HOS_PAD_SPEAKER=0          # nothing from the controller's speaker, whatever the menu says (HOS_PAD_SPEAKER_SYNC=-60: TV delay in ms; HOS_PS5_SPEAKER_VOICES=0, HOS_PS5_SPEAKER_WEAPONS=0, HOS_PS5_SPEAKER_ACCENTS=0: disable individual speaker additions)
+#HOS_PS5_HD_RUMBLE=0        # the controller's two motors, whatever the menu says (HOS_PS5_LIGHT=0/1/2, HOS_PS5_TRIGGERS=0: light bar and triggers; HOS_PS5_PULSE=0: RenHDrum only; HOS_PS5_AUDIO_HAPTICS=0: no game-audio haptics; HOS_PS5_RENHDRUM_CRISP=0, HOS_PS5_RENHDRUM_MOTOR=0)
+
+# ---- new in 4.7.0: one line each to put a part back as it was, without a rebuild (for finding a fault) ----
+#RX_VK_GAME_AA=1            # the game's own edge smoothing always runs, whatever the Anti-aliasing row says (0: never)
+#RX_VK_FSR4_4K=1            # FSR 4 draws at 4K and 60 too (unset: FSR 3.1 stands in for it there, FSR 4 takes about 11 ms a frame more at that size)
+#RX_VK_QSSR=0               # no Sony QSSR (experimental, from your own libScePsmlMfsr2b.prx): not in the Upscaler row, nothing of it loaded
+#RX_VK_QSSR_MOST=75         # the largest render scale with Sony QSSR, in percent (unset: 100 at 1440p, 75 at 4K: above that it takes more of the GPU than FSR 3.1)
+#RX_VK_QSSR_JITTER=-1       # for tests, if Sony QSSR shakes or blurs while you stand still (RX_VK_QSSR_MOTION=-1: if it smears in motion)
+#RX_VK_SUN_JITTER_BIAS=0    # sun shadows without the small slope lift they get while FSR 4 moves the camera by parts of a pixel
+#RX_VK_DRAW_BOXES=0         # draws that read the depth buffer split the render pass even when their screen boxes do not meet
+#RX_VK_FSR3_ACCUM_FP16=0    # AMD FSR 3.1 accumulates in 32-bit float instead of 16-bit
+#RX_VK_FSR3_SEC_FAST=0      # AMD FSR 3.1 uses the plain depth and reactive passes and clears its mip chain every frame
+#RX_VK_FSR3_FUSE_OUT=0      # AMD FSR 3.1 and FSR 4 write through the extra tone/output pass even with sharpness at 0
+#RX_VK_TEX_ROOM=0           # a texture's size goes by the free memory of that moment alone, as in 4.6.0
+#RX_VK_TEX_BACK_MB=4        # textures made small get their own size back at most so many MB at a time (unset: 2; more: sooner sharp, more work in one frame)
+#RX_VK_ZONE_TARGETS=0       # the big shadow map of the area left behind stays until the game itself gives it up
+#RX_VK_TEX_MAX_DIM_2D=1536  # single textures of 4096 x 4096 made 1536 on a side at most, not 2048
+#RX_VK_FG120_FORCE=0        # Frame generation to 120 Hz only runs when the display itself is at 120 Hz
+#HOS_PS5_FG120_HSYNC=0      # on a 60 Hz display, 120 fps are shown one frame a refresh, whole (every other one is left out), not cut in the middle of the picture
+#RX_VK_FG120_ASYNC=0        # at 60 to 120, frame generation runs on the graphics queue, not beside it
+#RX_VK_FG120_HUDTRACK=0     # at 60 to 120, speech bubbles and pickups do not get a motion of their own in made frames
+#RX_VK_FG120_LOSSLESS_GUIDE=0 # at 60 to 120 above 1080p, Lossless Scaling's frames without the game's own motion and depth (cheaper, more smear and doubled edges)
+#RX_VK_FG_LEAN3=0           # that motion and depth looked up anew for each pixel: the same picture, more of the GPU
+#RX_VK_FG_LEAN4=0           # the HUD's pieces searched and joined the long way: the same picture, more of the GPU
+#RX_VK_FSR3_KEEP=0          # FSR 3.1's images made again at every step of the render scale (a softer picture for a moment, and twice their memory)
+#HOS_PS5_VRR=0              # a variable refresh rate is never asked of the screen, whatever the menu says
+#HOS_PS5_FLIP_TIMES=0       # no line every 30 s in the log on how long the pictures were on the screen
+#HOS_PS5_MIC_FIR=0          # the microphone's filters a step at a time, as the game has them (30 to 50 fps while a loud note lasts)
+#HOS_SYNC_TABLE_SWEEP=0     # the game's finished locks and events keep their memory (some 4 MB a minute of play)
+#HOS_PS5_TRIGGER_PULSE_L2=0 # with a shield in hand the left trigger has its weight alone, without the short kicks of a swing or a hit

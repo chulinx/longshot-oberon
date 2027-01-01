@@ -80,6 +80,7 @@ struct Texture {
     uint32_t upload_gen = 0;   // (uploaded: above)
     uint64_t retry_frame = 0;   // (longshot #1162) an image whose upload failed: tried again from this frame (vk_texture.cpp)
     uint8_t upload_fails = 0;   // (base PS5, with #1162: failed uploads in a row; past 4 it is taken as uploaded, as before #1162)
+    std::vector<std::pair<uint64_t, uint64_t>> retry_dirty;   // (longshot #3679: what an upload over the GPU's texels that failed had to take)
     uint64_t map_sig = 0;     // (a texture in a virtual pool: its pages' mapping when last uploaded)
     std::vector<uint64_t> page_map;   // (and each 64 KB page's guest address then: what a remap changed)
     struct Run { uint64_t off, guest, n; };   // (and its storage as runs of contiguous guest memory)

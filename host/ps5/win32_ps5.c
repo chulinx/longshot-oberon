@@ -3779,7 +3779,9 @@ static void kick_tell(int64_t now) {
     }
     kick.kicks = kick.late_ns = kick.late_worst = kick.ns = kick.worst = kick.cpu_ns = 0;
 }
+void hos_ps5_qssr_before_submit(void *description);   /* (QSR1: host/ps5/qssr.c) */
 int32_t __wrap_sceAgcDriverSubmitDcb(void *description) {
+    hos_ps5_qssr_before_submit(description);   /* (QSR1: a waiting frame of QSSR's goes over the place the renderer kept for it; else nothing) */
     const int64_t t0 = kick_now();
     const int32_t r = __real_sceAgcDriverSubmitDcb(description);
     const int64_t t1 = kick_now();

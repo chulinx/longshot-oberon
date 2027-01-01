@@ -34,6 +34,7 @@
 #include "vk_gprof.h"      // (RX_VK_PASS_TIMING)
 #include "import_dead.h"   // (imports no game pool covers given back)
 #include "import_hold.h"
+#include "gpu_writes.h"    // (UP47, upstream #4864)
 #include "import_reach.h"
 #include "mirror_budget.h"   // (mirror_budget's rule, by the card)
 #include "mirror_trim.h"
@@ -1057,8 +1058,24 @@ int memory_gpu_written(uint64_t guest, uint64_t size) {
     return got;
 }
 bool memory_gpu_writes_any() { return !gpu_writes.empty(); }
+/// (UP47, upstream #4864) Heap-allocated so PS5 .bss stays 0 bytes larger.
+static GpuWrites& gpu_written_pages() {
+    static GpuWrites& w = *new GpuWrites;
+    return w;
+}
+bool memory_gpu_wrote_after(uint64_t guest, uint64_t size, uint64_t value) { return gpu_written_pages().newest(guest, size) > value; }
+uint64_t memory_gpu_done() { return mem_completed; }
+bool memory_mirrored(uint64_t guest, uint64_t size) {
+    if (!memory_mirrors_on()) return true;   // (PS5 unified memory: no mirrors; GPU reads guest memory directly)
+    std::lock_guard lk(pools_mu);
+    const auto it = imported.upper_bound(guest);
+    if (it == imported.begin()) return false;
+    const Pool& p = std::prev(it)->second;
+    return guest + size <= p.hi && p.mstate == Pool::MIRROR_ON && p.mirror;
+}
 void memory_stamp_gpu(uint64_t guest, uint64_t size) {
     if (!size) return;
+    gpu_written_pages().note(guest, size, mem_rec_value);
     memory_gpu_writes_note(guest, size);
     memory_stamp(guest, size);
     if (!gpu_pages_on()) return;
@@ -2298,7 +2315,9 @@ int capture_copy_helpers() {   // (copy_pages and copy_pairs share one pool of h
 void copy_split(CopyPart whole, int64_t n) {
     const int helpers = capture_copy_helpers();
     if (!helpers || n < 128) { whole.i0 = 0, whole.i1 = n; return copy_part(whole); }
-    const int k = helpers + 1;
+    // (UP47, upstream #4854) parts of ~32 copies, four a thread at most: helpers wake ~10 us apart, so finer chunks
+    // let whoever is awake steal the next chunk instead of waiting on a slow worker's entire share.
+    const int k = (int)std::clamp<int64_t>(n / 32, helpers + 1, 4 * (helpers + 1));
     int left = k - 1;
     auto part = [&](int i) {
         CopyPart w = whole;
@@ -2325,6 +2344,12 @@ void copy_split(CopyPart whole, int64_t n) {
         copy_part(w);
         lk.lock();
         --left;
+    }
+    // (UP47, upstream #4854) remaining tail is a few microseconds: spin briefly before a futex sleep
+    for (int i = 0; i < 64 && left; i++) {
+        lk.unlock();
+        for (int p = 0; p < 16; p++) __builtin_ia32_pause();
+        lk.lock();
     }
     copy_helpers.done.wait(lk, [&] { return left == 0; });
 }
@@ -5010,6 +5035,7 @@ void memory_note_gpu_write(uint64_t gpu, uint64_t size) {
         if (!host->gpu_ptr(gpu, &avail) || avail < size) return;
         guest = host->gpu_guest(gpu);
     }
+    gpu_written_pages().note(guest, size, GpuWrites::kNever);
     memory_gpu_writes_note(guest, size);   // (RX_VK_UB_SNAPSHOT's guard: a uniform range among them is bound in place)
     std::lock_guard lk(pools_mu);
     rb_hazard_locked(guest, guest + size);

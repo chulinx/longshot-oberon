@@ -82,6 +82,7 @@ struct WrittenSsbo {
 struct DepthSampleRef {
     Texture* tex = nullptr;
     uint32_t img_idx = 0;   // relative to draw's img_off
+    const void* by = nullptr;   // (UP47, #4864: const Shader::TextureDescriptor*)
 };
 
 struct ResolvedWrite {

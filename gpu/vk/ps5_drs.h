@@ -15,7 +15,9 @@
 
 namespace mkwvk::ps5_drs {
 
-constexpr float kMinDraws = 150.0f;
+// (2026-12-31, DRS3: 150 until now. The pause menu draws 172 to 180, so the scale climbed while it was open, 50 to 70 % at 3840x2160 in newyear10.log, and play went on at
+// 45 a second until it had come down again. 250 is what tells a menu's frame from the scene's everywhere else, and the menus say so themselves)
+constexpr float kMinDraws = 250.0f;
 constexpr float kCpuBoundGpuShare = 0.78f;
 constexpr float kStepDownGpuShare = 0.92f;
 constexpr float kSevereGpuShare = 1.15f;
@@ -52,6 +54,7 @@ struct Sample {
     int floor_pct = 75;
     bool active = false;
     bool apart = false;   // (the CPU and the GPU work on frames of their own: kGpuBusy)
+    bool menu = false;    // (DRS3: one of the game's menus was up in this window: what it cost says nothing about the scene)
 };
 
 struct Result {
@@ -116,9 +119,10 @@ struct Controller {
         out.action = Action::Hold;
 
         // Ignore menus / loading / empty frames so they don't pollute gameplay state.
-        if (s.draws < kMinDraws || s.gpu_ms <= 0.01f) {
+        if (s.menu || s.draws < kMinDraws || s.gpu_ms <= 0.01f) {
             over_win = 0;
             severe_win = 0;
+            under_win = 0;
             return out;
         }
 

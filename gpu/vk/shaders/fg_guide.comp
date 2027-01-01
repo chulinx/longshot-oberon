@@ -24,11 +24,17 @@
 // lines of the cache for a pixel each, all of the picture's tiles at the same time, and the lines were gone before the next place
 // needed them (fgcost.log: the guide 5.7 ms at 2560x1440 where Lossless Scaling's own 296 steps take 2.8). Now a thread a place,
 // neighbours beside neighbours, and the tile's sum in the group's own memory, in the order it had. RX_VK_FG_LEAN=0: 1 to 4
+// (2026-12-31, LEAN3) Passes 13 and 14 are passes 6 and 7. What is halfway at a place (find, some 22 reads) was worked out for each half size
+// pixel by the weight pass and then again for each full size one by the apply pass, 60 % of the guide's reads. The weight pass now leaves its
+// answer behind (the field: a half size pixel's motion in 1/16 pixels and which frames show it), and the apply pass takes it from the four
+// around a pixel where they are one surface; only at edges, where they are not, does it look for itself as before. RX_VK_FG_LEAN3=0: 6 and 7
 #ifndef PASS
 #define PASS 7
 #endif
 #define GROUND (PASS == 2 || PASS == 10)
 #define MARK (PASS == 4 || PASS == 11)
+#define WEIGHT (PASS == 6 || PASS == 13)
+#define APPLY (PASS == 7 || PASS == 14)
 #if PASS == 9
 layout(local_size_x = 64, local_size_y = 1) in;    // (a piece of a line)
 #elif PASS == 10 || PASS == 11
@@ -57,7 +63,7 @@ const float kFadeNear = 0.4;
 bool inside(vec2 uv) { return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))); }
 float gap(vec3 x, vec3 y) { const vec3 d = abs(x - y); return max(d.r, max(d.g, d.b)); }
 
-#define USES_DEPTH (PASS == 0 || GROUND || MARK || PASS == 6 || PASS == 7)
+#define USES_DEPTH (PASS == 0 || GROUND || MARK || WEIGHT || APPLY)
 #if USES_DEPTH
 layout(binding = 2) uniform sampler2D depth;      // (reversed: 1 - the game's)
 layout(binding = 3) uniform sampler2D motion;     // (render pixels from the new frame toward the one before, the figures' own in it)
@@ -78,18 +84,18 @@ bool figure(ivec2 t, out vec2 own) {
     return length(own - c) > 1.5 + 0.03 * length(c);
 }
 #endif
-#if MARK || PASS == 6 || PASS == 7
+#if MARK || WEIGHT || APPLY
 layout(binding = 4) uniform sampler2D scene_a;    // (the frame before, without its HUD)
 layout(binding = 5) uniform sampler2D scene_b;    // (the new frame, without its HUD)
 #elif GROUND
 layout(binding = 4) uniform sampler2D scene_b;
 #endif
-#if GROUND || MARK || PASS == 6 || PASS == 7
+#if GROUND || MARK || WEIGHT || APPLY
 layout(binding = 1, r32ui) uniform readonly uimage2D outlines;
 uint outline(vec2 uv) { return imageLoad(outlines, clamp(ivec2(uv * vec2(half_size)), ivec2(0), half_size - 1)).r; }
 const uint kThen = 1u, kMiddle = 2u, kNow = 4u;
 #endif
-#if MARK || PASS == 6 || PASS == 7
+#if MARK || WEIGHT || APPLY
 layout(binding = 6) uniform sampler2D ground;     // (yz: the still world's motion, 0..1 of the picture; w: a light's glow near; passes
                                                   // 6 and 7, x: something the game does not know moves here)
 /// The still world's motion at uv of the new frame: behind a figure, that of the tiles around it
@@ -105,7 +111,7 @@ vec2 still_at(vec2 u, out vec2 m) {
 }
 #endif
 
-#if MARK || PASS == 6 || PASS == 7
+#if MARK || WEIGHT || APPLY
 layout(binding = 9) uniform sampler2D depth_then;   // (LSG4: the frame before's depth, reversed)
 float nearness(vec2 uv) { return texelFetch(depth, texel(uv), 0).r; }
 /// Whether the frame before shows the still surface the new one has at q (its motion m), or something nearer over it
@@ -193,7 +199,7 @@ void find(vec2 u, out vec2 q, out vec2 m, out bool b, out bool a, out float edge
 }
 #endif
 
-#if MARK || PASS == 7
+#if MARK || APPLY
 /// (JL1) What the two frames show at a and b, a 4 pixel box each (grass that shimmers is the same grass), each against what the other
 /// shows around its place, 3 pixels away: whether one of them lies within the other's, its light as bright as the other's. Where
 /// the motion is the surface's, it does, also at the edge of something near; where it is something else's, a textured surface
@@ -220,7 +226,17 @@ bool fits(vec2 at_a, vec2 at_b) {
 }
 #endif
 
-#if PASS == 6 || PASS == 7
+#if PASS == 13 || PASS == 14
+/// (LEAN3) The field's word: which frames show what is halfway there (1 both, 2 the frame before alone, 3 the new one alone; 0: look again) and
+/// its motion in 1/16 of a pixel, 15 bits each way
+uint field_word(uint which, vec2 m) {
+    const ivec2 k = ivec2(round(m * vec2(pc.size) * 16.0)) + 16384;
+    if (which == 0u || any(lessThan(k, ivec2(0))) || any(greaterThan(k, ivec2(32767)))) return 0u;
+    return which << 30 | uint(k.x) << 15 | uint(k.y);
+}
+vec2 field_motion(uint w) { return (vec2(float(w >> 15 & 32767u), float(w & 32767u)) - 16384.0) / 16.0; }   // (pixels)
+#endif
+#if WEIGHT || APPLY
 /// The still world from the frame before (at a) and the new one (at b); near a light the darker of the two: its glow lies elsewhere
 /// on each, and the weight pass puts it back where it belongs
 vec3 unlit(vec2 a, bool has_a, vec2 b, bool has_b, float glow) {
@@ -396,9 +412,12 @@ void main() {
     }
     imageStore(spread, t, vec4(m, here.yzw));
 }
-#elif PASS == 6   // ---- weight ----
+#elif WEIGHT   // ---- weight (13: LEAN3) ----
 layout(binding = 0, rgba16f) uniform writeonly image2D weight;   // (w: the weight; xyz: the light a glow adds there)
 layout(binding = 7, rgba8) uniform readonly image2D made;
+#if PASS == 13
+layout(binding = 8, r32ui) uniform writeonly uimage2D field;
+#endif
 void main() {
     const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(g, half_size))) return;
@@ -407,6 +426,11 @@ void main() {
     bool in_b, in_a;
     float edge;
     find(u, q, m, in_b, in_a, edge);
+#if PASS == 13
+    // (kept where the place is what its motion says; one moved off an edge, or further from it than a tenth of a pixel, is looked for again)
+    const bool plain = length((q - (u - 0.5 * m)) * vec2(pc.size)) < 0.1;
+    imageStore(field, g, uvec4(field_word(!plain ? 0u : in_a && in_b ? 1u : in_a ? 2u : in_b ? 3u : 0u, m)));
+#endif
     float w = 0.0;
     vec3 light = vec3(0.0);
     if ((in_a || in_b) && (outline(u) & kMiddle) == 0u) {
@@ -588,10 +612,43 @@ void main() {
     const ivec2 t = ivec2(gl_GlobalInvocationID.xy);
     if (all(lessThan(t, pc.render))) imageStore(kept, t, vec4(texelFetch(depth, t, 0).r));
 }
-#else   // ---- apply ----
+#else   // ---- apply (14: LEAN3) ----
 layout(binding = 0, rgba8) uniform image2D made;
 layout(binding = 7) uniform sampler2D weight;
 layout(binding = 8, r32ui) uniform readonly uimage2D middles;
+#if PASS == 14
+layout(binding = 10, r32ui) uniform readonly uimage2D field;
+shared uint near_field[36];    // (the field's 6 x 6 around the group's 4 x 4)
+shared vec4 near_weight[64];   // (the weights' 8 x 8)
+/// The weights at a full size pixel as the four looks 2 pixels away from it give them, out of the group's own memory
+vec4 weight_at(ivec2 g, ivec2 first) {
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < 4; k++) {
+        const vec2 at = (vec2(g) + 0.5 + vec2(k % 2 == 0 ? 2.0 : -2.0, k < 2 ? 2.0 : -2.0)) * 0.5 - 0.5;
+        const ivec2 c = ivec2(floor(at)), i = clamp(c - first + 2, ivec2(0), ivec2(6));
+        const vec2 f = at - vec2(c);
+        sum += mix(mix(near_weight[i.y * 8 + i.x], near_weight[i.y * 8 + i.x + 1], f.x),
+                   mix(near_weight[i.y * 8 + i.x + 8], near_weight[i.y * 8 + i.x + 9], f.x), f.y);
+    }
+    return 0.25 * sum;
+}
+/// What is halfway at a full size pixel by the four half size ones around it: true where they are one surface, seen by the same frames
+bool from_field(ivec2 g, ivec2 first, out vec2 m, out bool b, out bool a) {
+    const vec2 at = (vec2(g) + 0.5) * 0.5 - 0.5;
+    const ivec2 c = ivec2(floor(at)), i = c - first + 1;
+    const vec2 f = at - vec2(c);
+    const uint w0 = near_field[i.y * 6 + i.x], w1 = near_field[i.y * 6 + i.x + 1], w2 = near_field[i.y * 6 + i.x + 6], w3 = near_field[i.y * 6 + i.x + 7];
+    const uint which = w0 >> 30;
+    m = vec2(0.0), b = false, a = false;
+    if (which == 0u || (w1 >> 30) != which || (w2 >> 30) != which || (w3 >> 30) != which) return false;
+    const vec2 m0 = field_motion(w0), m1 = field_motion(w1), m2 = field_motion(w2), m3 = field_motion(w3);
+    const vec2 apart = max(max(m0, m1), max(m2, m3)) - min(min(m0, m1), min(m2, m3));
+    if (max(apart.x, apart.y) > 0.5 + 0.01 * (abs(m0.x) + abs(m0.y))) return false;
+    m = mix(mix(m0, m1, f.x), mix(m2, m3, f.x), f.y) / vec2(pc.size);
+    a = which != 3u, b = which != 2u;
+    return true;
+}
+#endif
 /// A figure's own motion at uv of the new frame, or v where none is
 vec2 own_at(vec2 uv, vec2 v) {
     vec2 own;
@@ -599,11 +656,22 @@ vec2 own_at(vec2 uv, vec2 v) {
 }
 void main() {
     const ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+#if PASS == 14
+    const ivec2 first = ivec2(gl_WorkGroupID.xy) * 4;
+    const int li = int(gl_LocalInvocationIndex);
+    near_weight[li] = texelFetch(weight, clamp(first - 2 + ivec2(li & 7, li >> 3), ivec2(0), half_size - 1), 0);
+    if (li < 36) near_field[li] = imageLoad(field, clamp(first - 1 + ivec2(li % 6, li / 6), ivec2(0), half_size - 1)).r;
+    barrier();
+#endif
     if (any(greaterThanEqual(g, pc.size))) return;
     const vec2 px = 1.0 / vec2(pc.size), u = (vec2(g) + 0.5) * px;
     const uint mid = imageLoad(middles, min(g / 2, half_size - 1)).r;
+#if PASS == 14
+    const vec4 lw = weight_at(g, first);
+#else
     const vec4 lw = 0.25 * (textureLod(weight, u + vec2(2.0, 2.0) * px, 0.0) + textureLod(weight, u + vec2(-2.0, 2.0) * px, 0.0) +
                             textureLod(weight, u + vec2(2.0, -2.0) * px, 0.0) + textureLod(weight, u + vec2(-2.0, -2.0) * px, 0.0));
+#endif
     const float w = lw.w;
     if (mid == 0u && w <= 0.0 && pc.mode != 2) return;
     const vec4 was = imageLoad(made, g);
@@ -640,6 +708,10 @@ void main() {
         vec2 q, m;
         bool in_b, in_a;
         float edge;
+#if PASS == 14
+        if (from_field(g, first, m, in_b, in_a)) q = u - 0.5 * m;
+        else
+#endif
         find(u, q, m, in_b, in_a, edge);
         if (in_a || in_b) {
             const float glow = textureLod(ground, u * vec2(pc.size) / vec2(kTile * tiles), 0.0).w;

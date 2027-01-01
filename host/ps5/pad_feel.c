@@ -1,23 +1,32 @@
-/* (longshot) What the controller gives back on the PS5, beside its two motors (2026-12-28, HAP1): three rows of the menu's Controls tab, each Off at first, each
-   changed at once, and none of them costs anything while Off.
+/* (longshot) DualSense haptics, adaptive triggers, and light bar on PS5 (HAP1 / HAP2 / HAP3):
+   three rows of the menu's Controls tab (HD rumble, Light bar, Trigger feel), each Off at first, live-toggleable,
+   and zero cost while Off (runtime state is heap-allocated lazily on first enable).
 
-   HD rumble. The game sends its vibration as the console it was made for plays it: for each side of the controller two tones, each with its own strength and its
-   own pitch, every 5 ms (host/nn_hid.c vibration_send). The two motors get the stronger side of that and no pitch. The DualSense's voice coils can play it as it
-   is: a PS5 title feeds them as sound, one channel a side, through an audio port of its own type (10), the pad in its fine mode (1; the motors' is 2). Here a
-   thread makes the two tones of each side and hands them over, 256 samples at a time.
-   The curve of the strengths (3.5 a^0.75, for a game of the second console), the 4 ms the tones take to follow and the ceiling of 0.8 that spares the coils are
-   RenHDrum's, by Three-Dola (github.com/trzz1214/RenHDrum, MIT): HD Rumble by RenHDrum. The port's type: KytyPS5's pull request 843.
-   No port, or none that takes sound: the two motors go on as before.
+   - Voice-coil HD rumble (sceAudioOutOpen type 10, pad fine mode 1):
+     Combines RenHDrum v0.8.1 (github.com/trzz1214/RenHDrum, MIT) — Switch 2 Mode 2 law, HdCrispNotes, MotorStudio
+     heavy-impact 75 Hz glide & sustained boom, per-side 250 ms watchdog, post-DSP volume & speaker ducking —
+     with Pulse of Time (github.com/Balemuni/pulse-of-time, GPL-3.0) — Layer 1 onset-gated 3-band game-audio haptics
+     and Layer 2 procedural effects & continuous textures (weapon swings, combos, spin charge, bow/slingshot creak &
+     release snap, dry-fire, shield blocks, enemy hits/kills, movement, footsteps, climbing, swimming, Epona, UI).
+   - Dual adaptive triggers (L2 + R2 via scePadSetTriggerEffect):
+     Progressive bow & slingshot tension (with live R2 fallback if SLOPE_FEEDBACK is refused by firmware), dry-fire
+     wall, hookshot detent & chain ratchet, fishing line tension, L2 shield weight & block kick, spin-charge tremor,
+     Quad directional weapon-swing pulses, and RenHDrum TriTrigger rumble-reactive fallback.
+   - Light bar: Dynamic (Pulse of Time scene/tunic/song/elemental/combat/low-health/flashes) or Hearts-only.
 
-   Light bar. The hearts left, green over yellow to red, and a slow beat on the last one.
-
-   Trigger feel. R2 like a string while the bow or the slingshot is drawn, a click point while the hook is held, a line's pull while fishing.
-   Where the hero's action is read comes from Pulse of Time (github.com/Balemuni/pulse-of-time, GPL-3.0).
-
-   HOS_PS5_HD_RUMBLE, HOS_PS5_LIGHT, HOS_PS5_TRIGGERS = 0 or 1: the row for a run, whatever the menu says. */
+   Env switches:
+     HOS_PS5_HD_RUMBLE=0/1, HOS_PS5_LIGHT=0/1/2, HOS_PS5_TRIGGERS=0/1
+     HOS_PS5_PULSE=0 (disable Pulse of Time layer), HOS_PS5_AUDIO_HAPTICS=0 (disable Layer 1 audio-to-haptics),
+     HOS_PS5_RENHDRUM_CRISP=0, HOS_PS5_RENHDRUM_MOTOR=0, HOS_PS5_SPEAKER_ACCENTS=0,
+     HOS_PS5_TRIGGER_PULSE_L2=0 (HAP3: the left trigger's short pulses not over the shield's weight),
+     HOS_PS5_TRIGGERS_IN_MENUS=1 (HAP4: the triggers keep their effects in the menus). */
 #include "../hos.h"
+#include "../pad_speaker.h"
 #include "../../gpu/vk/vk_api.h"   /* (HOS_OPT_PAD_*) */
 #include "platform.h"
+#include "renhdrum_ps5.h"
+#include "pulse_fx.h"
+#include "pulse_of_time.h"
 #include <fcntl.h>
 #include <math.h>
 #include <stdlib.h>
@@ -36,190 +45,406 @@ int scePadSetVibration(int32_t handle, const void *vibration);
 int scePadSetTriggerEffect(int32_t handle, const void *param);
 int scePadResetLightBar(int32_t handle);
 int rx_option(int id, int otherwise);
+int hos_ps5_unit_data(uintptr_t addr);   /* (win32_ps5.c: 0 where reading would only back empty memory) */
 
 enum { PORT_VIBRATION = 10, FORMAT_S16_STEREO = 1, GRAIN = 256, RATE = 48000 };
 enum { PAD_FINE = 1, PAD_MOTORS = 2 };
+static const uint64_t POT_MAIN_BASE = 0x80020000ULL;
 
-static volatile int fine_on, light_on, triggers_on, fine_plays;   /* (the rows, as the thread last read them; whether the coils play) */
+static volatile int fine_on, light_mode, triggers_on, fine_plays;
+static volatile int pulse_on = 1, audio_hap_on = 1, spk_accents_on = 1;
 
-static int row(int id, const char *env, int *kept) {   /* (kept: -2 not read yet, -1 no switch) */
+static int row_int(int id, const char *env, int *kept, int maxv) {
     if (*kept == -2) {
         const char *e = getenv(env);
-        *kept = e && *e ? atoi(e) != 0 : -1;
+        if (e && *e) {
+            int v = atoi(e);
+            *kept = v < 0 ? 0 : (v > maxv ? maxv : v);
+        } else {
+            *kept = -1;
+        }
     }
-    return *kept >= 0 ? *kept : rx_option(id, 0) != 0;
+    const int v = *kept >= 0 ? *kept : rx_option(id, 0);
+    return v < 0 ? 0 : (v > maxv ? maxv : v);
 }
 
-/* ---- the game's values, from its vibration thread */
+static int env_default_on(const char *name) {
+    const char *e = getenv(name);
+    return !(e && *e == '0');
+}
 
+/* ---- Lazy heap-allocated runtime (zero .bss bloat, zero cost while Off) ---- */
+typedef struct {
+    RenDsp ren;
+    PotSynth synth;
+    PotEngine pot;
+    RenTriTrigger tri[2];
+    float ren_l[GRAIN], ren_r[GRAIN];
+    float pot_l[GRAIN], pot_r[GRAIN], pot_spk[GRAIN];
+    float spk_mix[GRAIN];
+} FeelRuntime;
+
+static FeelRuntime *volatile g_rt;
+static SRWLOCK rt_init_lock = SRWLOCK_INIT;
 static SRWLOCK value_lock = SRWLOCK_INIT;
-/* {strength, pitch} of the low tone, then of the high one; last: what the game asks for now; strongest: the strongest since the coils' last grain, so that a tick
-   shorter than a grain is not lost */
-static float last[2][4] = {{0.0f, 160.0f, 0.0f, 320.0f}, {0.0f, 160.0f, 0.0f, 320.0f}}, strongest[2][4];
-static int have_strongest[2];
-static int64_t value_ns;
+static SRWLOCK snap_lock = SRWLOCK_INIT;
+static SRWLOCK input_lock = SRWLOCK_INIT;
 
-static float strength(const float v[4]) { return (v[0] > 0.0f ? v[0] : 0.0f) + (v[2] > 0.0f ? v[2] : 0.0f); }
+static PotInput g_input;
+static int64_t g_last_tap_ns;
+static volatile int g_fallback_life, g_fallback_max;
+
+static int guest_peek(uint64_t va, void *dst, size_t n) {
+    const void *p = va >= 0x100000ULL && n ? hos_guest_range(va, n) : NULL;
+    if (!p) return 0;
+    /* (HAP3) A pointer kept past its actor can lead to a page nothing was ever written to: read, it would be backed with 64 KB of memory for good */
+    if (hos_ps5_unit_data((uintptr_t)p) == 0 || hos_ps5_unit_data((uintptr_t)p + n - 1) == 0) return 0;
+    memcpy(dst, p, n);
+    return 1;
+}
+
+static FeelRuntime *rt_ensure(void) {
+    FeelRuntime *rt = __atomic_load_n(&g_rt, __ATOMIC_ACQUIRE);
+    if (rt) return rt;
+    AcquireSRWLockExclusive(&rt_init_lock);
+    rt = g_rt;
+    if (!rt) {
+        rt = (FeelRuntime *)calloc(1, sizeof *rt);
+        if (rt) {
+            const int crisp = env_default_on("HOS_PS5_RENHDRUM_CRISP");
+            const int motor = env_default_on("HOS_PS5_RENHDRUM_MOTOR");
+            pulse_on = env_default_on("HOS_PS5_PULSE");
+            audio_hap_on = env_default_on("HOS_PS5_AUDIO_HAPTICS");
+            spk_accents_on = env_default_on("HOS_PS5_SPEAKER_ACCENTS");
+            ren_dsp_init(&rt->ren, REN_NX2_MODE_SW2, crisp);
+            rt->ren.motor_studio = motor;
+            pot_synth_init(&rt->synth);
+            rt->synth.enabled = pulse_on;
+            rt->synth.audio_layer_on = pulse_on && audio_hap_on;
+            pot_init(&rt->pot, guest_peek, POT_MAIN_BASE);
+            rt->pot.pulse_over_weight = env_default_on("HOS_PS5_TRIGGER_PULSE_L2");
+            ren_tri_init(&rt->tri[0]);
+            ren_tri_init(&rt->tri[1]);
+            __atomic_store_n(&g_rt, rt, __ATOMIC_RELEASE);
+            hos_log("pad: RenHDrum v0.8.1 (crisp=%d motor=%d) + Pulse of Time (pulse=%d audio=%d) ready (HAP3)",
+                    crisp, motor, pulse_on, audio_hap_on);
+        }
+    }
+    ReleaseSRWLockExclusive(&rt_init_lock);
+    return rt;
+}
+
+/* ---- External entry points called by host/nn_hid.c, host/nn_audio.c, host/hos_main.c, host/ps5/hos_sdl_ps5.c ---- */
 
 void hos_ps5_feel_value(int side, const float v[4]) {
-    if (!fine_on) return;
-    side &= 1;
+    if (!__atomic_load_n(&fine_on, __ATOMIC_RELAXED) && !__atomic_load_n(&triggers_on, __ATOMIC_RELAXED)) return;   /* (HAP3: the triggers answer it too) */
+    FeelRuntime *rt = __atomic_load_n(&g_rt, __ATOMIC_ACQUIRE);
+    if (!rt) return;
+    const int64_t now_ms = hos_now_ns() / 1000000LL;
     AcquireSRWLockExclusive(&value_lock);
-    memcpy(last[side], v, sizeof last[side]);
-    if (!have_strongest[side] || strength(v) >= strength(strongest[side])) memcpy(strongest[side], v, sizeof last[side]), have_strongest[side] = 1;
-    value_ns = hos_now_ns();
-    ReleaseSRWLockExclusive(&value_lock);
-}
-/* Whether the coils play the vibration: host/ps5/hos_sdl_ps5.c leaves the first player's motors alone then */
-int hos_ps5_feel_plays(void) { return fine_plays; }
-
-static void take_values(float v[2][4]) {
-    AcquireSRWLockExclusive(&value_lock);
-    const int stale = hos_now_ns() - value_ns > 1000000000LL;   /* (the game's vibration thread stands still: no tone is held for ever) */
-    for (int s = 0; s < 2; s++) {
-        memcpy(v[s], have_strongest[s] ? strongest[s] : last[s], sizeof v[s]);
-        have_strongest[s] = 0;
-        if (stale) v[s][0] = v[s][2] = 0.0f;
-    }
+    ren_dsp_push(&rt->ren, side, v, now_ms);
     ReleaseSRWLockExclusive(&value_lock);
 }
 
-/* ---- the tones */
+int hos_ps5_feel_plays(void) { return __atomic_load_n(&fine_plays, __ATOMIC_RELAXED); }
 
-typedef struct {
-    float amp[2], freq[2];
-    float turn[2];   /* (where each tone is in its period, 0 to 1) */
-} Coil;
-
-static float clean(float v, float lo, float hi, float otherwise) { return v == v && v > 0.0f ? v < lo ? lo : v > hi ? hi : v : otherwise; }
-static float felt(float a) {
-    a = clean(a, 0.0f, 1.0f, 0.0f);
-    if (a <= 0.001f) return 0.0f;
-    const float f = 3.5f * powf(a, 0.75f);
-    return f < 1.0f ? f : 1.0f;
+void hos_ps5_feel_audio(const int16_t *pcm, int frames, int channels) {
+    if (!__atomic_load_n(&fine_plays, __ATOMIC_RELAXED)) return;
+    FeelRuntime *rt = __atomic_load_n(&g_rt, __ATOMIC_ACQUIRE);
+    if (!rt || !rt->synth.enabled || !rt->synth.audio_layer_on) return;
+    pot_audio_push_s16(&rt->synth, pcm, frames, channels);
 }
-/* One side's grain, every other sample of out. v: the game's value; percent: the menu's Rumble strength */
-static void coil_grain(Coil *c, const float v[4], int percent, int16_t *out) {
-    float amp[2] = {felt(v[0]) * (float)percent / 100.0f, felt(v[2]) * (float)percent / 100.0f};
-    const float freq[2] = {clean(v[1], 20.0f, 1000.0f, 160.0f), clean(v[3], 20.0f, 1000.0f, 320.0f)};
-    const float sum = amp[0] + amp[1];
-    if (sum > 1.0f) amp[0] /= sum, amp[1] /= sum;
-    if (sum <= 0.0f && c->amp[0] < 0.0005f && c->amp[1] < 0.0005f) {
-        c->amp[0] = c->amp[1] = 0.0f;
-        for (int i = 0; i < GRAIN; i++) out[2 * i] = 0;
+
+void hos_ps5_feel_input(const struct pad *p) {
+    if (!p) return;
+    if (!__atomic_load_n(&fine_on, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&light_mode, __ATOMIC_RELAXED) &&
+        !__atomic_load_n(&triggers_on, __ATOMIC_RELAXED))
         return;
-    }
-    for (int t = 0; t < 2; t++)   /* (a tone that starts starts at its own pitch: it does not glide there from the last one's) */
-        if (c->amp[t] < 0.0005f) c->freq[t] = freq[t];
-    const float k = 0.0051948f;   /* (1 - exp(-1000 / (48000 * 4)): 4 ms) */
-    for (int i = 0; i < GRAIN; i++) {
-        float s = 0.0f;
-        for (int t = 0; t < 2; t++) {
-            c->amp[t] += (amp[t] - c->amp[t]) * k;
-            c->freq[t] += (freq[t] - c->freq[t]) * k;
-            c->turn[t] += c->freq[t] / (float)RATE;
-            if (c->turn[t] >= 1.0f) c->turn[t] -= 1.0f;
-            s += c->amp[t] * sinf(6.2831853f * c->turn[t]);
-        }
-        s = s > 1.0f ? 1.0f : s < -1.0f ? -1.0f : s;
-        out[2 * i] = (int16_t)(s * 0.8f * 32767.0f);
-    }
+    float accel[3] = {0, 0, 0}, gyro[3] = {0, 0, 0};
+    (void)pad_player_motion(0, accel, gyro);
+    AcquireSRWLockExclusive(&input_lock);
+    g_input.buttons = p->held;
+    g_input.lx = p->left_x;
+    g_input.ly = p->left_y;
+    g_input.l2 = p->l2;
+    g_input.r2 = p->r2;
+    g_input.gyro[0] = gyro[0];
+    g_input.gyro[1] = gyro[1];
+    g_input.gyro[2] = gyro[2];
+    g_input.connected = 1;
+    ReleaseSRWLockExclusive(&input_lock);
 }
 
-/* ---- the hero, read on the game's thread at his update */
-
-static volatile int64_t hero_ns;   /* (his last update: none for a while, and the game is paused, loading or in its title) */
-static volatile int life_now, life_max, hero_does;
-enum { DOES_NOTHING, DOES_DRAW, DOES_HOOK, DOES_FISH };
-
-static uint64_t peek64(uint64_t a) {
-    const void *p = a >= 0x100000 ? hos_guest_range(a, 8) : NULL;
-    uint64_t v = 0;
-    if (p) memcpy(&v, p, 8);
-    return v;
-}
-/* What the hero is doing, of what the triggers answer to: his actions, one for each of five layers */
-static int hero_action(uint64_t actor) {
-    const uint64_t parts = peek64(actor + 0x270), layers = parts ? peek64(parts + 0x188) : 0;
-    for (int i = 0; layers && i < 5; i++) {
-        const uint64_t slot = peek64(layers + 0x1c0 + 8 * (uint64_t)i);
-        const void *p = slot >= 0x100000 ? hos_guest_range(slot, 0x50) : NULL;
-        if (!p) continue;
-        int32_t what;
-        memcpy(&what, (const char *)p + 0x28, 4);
-        if (what == 282) memcpy(&what, (const char *)p + 0x4c, 4);
-        if (what == 59 || what == 181) return DOES_DRAW;
-        if (what == 5 || what == 6) return DOES_HOOK;
-        if (what == 52) return DOES_FISH;
-    }
-    return DOES_NOTHING;
-}
 int hos_game_life(int *life, int *max);   /* host/game_state_tap.c */
 void hos_ps5_feel_tap(uint64_t actor) {
-    if (!light_on && !triggers_on) return;
-    const int64_t now = hos_now_ns();
-    if (now - hero_ns < 15000000) return;   /* (once a step of the game) */
-    hero_ns = now;
-    static int64_t life_ns, seen_ns;
-    if (light_on && now - life_ns >= 100000000) {
-        life_ns = now;
-        int life, max;
-        if (hos_game_life(&life, &max) && max > 0 && max <= 400 && life >= 0 && life <= max) life_max = max, life_now = life;
-    }
-    if (triggers_on) {
-        const int does = hero_action(actor);
-        if (does) seen_ns = now;
-        if (does || now - seen_ns > 150000000) hero_does = does;   /* (a layer reads empty for a step now and then while the game changes it) */
+    const int64_t now_ns = hos_now_ns();
+    const int64_t now_ms = now_ns / 1000000LL;
+    const int feel_active = __atomic_load_n(&fine_on, __ATOMIC_RELAXED) ||
+                            __atomic_load_n(&light_mode, __ATOMIC_RELAXED) ||
+                            __atomic_load_n(&triggers_on, __ATOMIC_RELAXED);
+    FeelRuntime *rt = feel_active ? __atomic_load_n(&g_rt, __ATOMIC_ACQUIRE) : NULL;
+    if (!rt) return;
+    g_last_tap_ns = now_ns;
+
+    if (pulse_on) {
+        if (pot_tap_guest(&rt->pot, actor, now_ms)) {
+            AcquireSRWLockExclusive(&snap_lock);
+            /* Accumulate unread one-shot combat events so fast taps never drop a hit */
+            const int prev_hits = rt->pot.snap_pub.hit_events;
+            const int prev_kill = rt->pot.snap_pub.kill_fx;
+            const float prev_kpan = rt->pot.snap_pub.kill_pan;
+            const int prev_tele = rt->pot.snap_pub.telegraph_event;
+            const float prev_tpan = rt->pot.snap_pub.telegraph_pan;
+            const int prev_tboss = rt->pot.snap_pub.telegraph_boss;
+            const int prev_blk = rt->pot.snap_pub.enemy_blocked_event;
+            rt->pot.snap_pub = rt->pot.snap_work;
+            rt->pot.snap_pub.hit_events += prev_hits;
+            if (!rt->pot.snap_pub.kill_fx && prev_kill) {
+                rt->pot.snap_pub.kill_fx = prev_kill;
+                rt->pot.snap_pub.kill_pan = prev_kpan;
+            }
+            if (!rt->pot.snap_pub.telegraph_event && prev_tele) {
+                rt->pot.snap_pub.telegraph_event = prev_tele;
+                rt->pot.snap_pub.telegraph_pan = prev_tpan;
+                rt->pot.snap_pub.telegraph_boss = prev_tboss;
+            }
+            if (!rt->pot.snap_pub.enemy_blocked_event && prev_blk)
+                rt->pot.snap_pub.enemy_blocked_event = prev_blk;
+            ReleaseSRWLockExclusive(&snap_lock);
+        }
+    } else if (light_mode) {
+        static int64_t life_ms;
+        if (now_ms - life_ms >= 100) {
+            life_ms = now_ms;
+            int life, max;
+            if (hos_game_life(&life, &max) && max > 0 && max <= 400 && life >= 0 && life <= max)
+                g_fallback_max = max, g_fallback_life = life;
+        }
     }
 }
 
-/* ---- the light and the triggers */
+/* ---- PS5 Hardware Light Bar & Dual Adaptive Triggers (L2 + R2) ---- */
 
-static void light_step(int32_t handle, int64_t now) {
-    static int32_t on_handle = -1;
-    static uint32_t sent = ~0u;
-    if (!light_on) {
-        if (on_handle == handle) (void)scePadResetLightBar(handle);   /* (the console's own colour for the player) */
-        on_handle = -1, sent = ~0u;
-        return;
-    }
-    const int life = life_now, max = life_max;
-    if (max <= 0) return;   /* (no hero yet) */
-    const float part = (float)life / (float)max;
-    float r = part >= 0.5f ? 2.0f * (1.0f - part) : 1.0f, g = part >= 0.5f ? 1.0f : 2.0f * part, bright = 1.0f;
-    if (life <= 4 && now - hero_ns < 500000000) bright = 0.55f + 0.45f * sinf((float)(now % 1000000000) * 6.2831853e-9f);   /* (the last heart: once a second) */
-    const uint8_t red = (uint8_t)(r * bright * 255.0f), green = (uint8_t)(g * bright * 200.0f), blue = (uint8_t)(part >= 0.5f ? 20.0f * bright : 0.0f);
-    const uint32_t want = (uint32_t)red << 16 | (uint32_t)green << 8 | blue;
-    if (want == sent && on_handle == handle) return;
-    sent = want, on_handle = handle;
-    pad_player_light_bar(0, red, green, blue);
-}
-
-struct trigger_command { uint32_t mode; uint8_t zero[4], data[48]; };   /* (0 off; 1 from data[0] on a pull of data[1]; 2 a click between data[0] and data[1], data[2] strong;
-                                                                          5 from data[0] to data[1] a pull growing from data[2] to data[3]: places 0 to 9, strengths 1 to 8) */
+struct trigger_command { uint32_t mode; uint8_t zero[4], data[48]; };
 struct trigger_param { uint8_t which, zero[7]; struct trigger_command l2, r2; };
 _Static_assert(sizeof(struct trigger_param) == 120, "the console's trigger effects are 120 bytes");
 
-static void trigger_step(int32_t handle, int64_t now) {
-    static int32_t on_handle = -1;
-    static int sent;
-    const int want = triggers_on && now - hero_ns < 300000000 ? hero_does : DOES_NOTHING;
-    if (want == sent && (on_handle == handle || !want)) return;
-    struct trigger_param p;
-    memset(&p, 0, sizeof p);
-    p.which = 2;   /* (R2) */
-    if (want == DOES_DRAW) p.r2.mode = 1, p.r2.data[0] = 2, p.r2.data[1] = 6;   /* (mode 5, a growing pull, is refused: 0x80920001) */
-    else if (want == DOES_HOOK) p.r2.mode = 2, p.r2.data[0] = 3, p.r2.data[1] = 6, p.r2.data[2] = 7;
-    else if (want == DOES_FISH) p.r2.mode = 1, p.r2.data[0] = 2, p.r2.data[1] = 4;
-    const int rc = scePadSetTriggerEffect(handle, &p);
-    static int said;
-    if (!said || rc < 0) {
-        if (said < 3) said++, hos_log("pad: trigger effect %d: 0x%08x", want, (unsigned)rc);
+static int g_slope_mode = -1; /* -1 = not probed, 5 = SLOPE_FEEDBACK, 4 = MULTIPLE_POSITION_FEEDBACK, 1 = dynamic FEEDBACK */
+static int g_vib_ok = 1;
+
+static void encode_trigger_cmd(struct trigger_command *cmd, const RenTriggerEffect *ef, float pull_01) {
+    memset(cmd, 0, sizeof *cmd);
+    if (!ef || ef->kind == REN_TRIG_OFF) {
+        cmd->mode = 0;
+        return;
     }
-    sent = want, on_handle = handle;
+    if (ef->kind == REN_TRIG_FEEDBACK) {
+        cmd->mode = 1;
+        cmd->data[0] = ef->a > 9 ? 9 : ef->a;
+        cmd->data[1] = ef->b > 8 ? 8 : ef->b;
+    } else if (ef->kind == REN_TRIG_WEAPON) {
+        uint8_t s = ef->a < 2 ? 2 : (ef->a > 7 ? 7 : ef->a);
+        uint8_t e = ef->b <= s ? (uint8_t)(s + 1) : (ef->b > 8 ? 8 : ef->b);
+        cmd->mode = 2;
+        cmd->data[0] = s;
+        cmd->data[1] = e;
+        cmd->data[2] = ef->c < 1 ? 1 : (ef->c > 8 ? 8 : ef->c);
+    } else if (ef->kind == REN_TRIG_VIBRATION && g_vib_ok) {
+        cmd->mode = 3;
+        cmd->data[0] = ef->a > 9 ? 9 : ef->a;
+        cmd->data[1] = ef->b < 1 ? 1 : (ef->b > 8 ? 8 : ef->b);
+        cmd->data[2] = ef->c < 1 ? 1 : ef->c;
+    } else if (ef->kind == REN_TRIG_SLOPE) {
+        const uint8_t sp = ef->a > 8 ? 8 : ef->a;
+        const uint8_t ep = ef->b <= sp ? (uint8_t)(sp + 1) : (ef->b > 9 ? 9 : ef->b);
+        const uint8_t ss = ef->c < 1 ? 1 : (ef->c > 8 ? 8 : ef->c);
+        const uint8_t es = ef->d < 1 ? 1 : (ef->d > 8 ? 8 : ef->d);
+        if (g_slope_mode == 5) {
+            cmd->mode = 5;
+            cmd->data[0] = sp;
+            cmd->data[1] = ep;
+            cmd->data[2] = ss;
+            cmd->data[3] = es;
+        } else if (g_slope_mode == 4) {
+            /* Hardware 10-zone progressive slope via MULTIPLE_POSITION_FEEDBACK */
+            cmd->mode = 4;
+            for (int z = 0; z < 10; z++) {
+                if (z < (int)sp) {
+                    cmd->data[z] = 0;
+                } else if (z >= (int)ep) {
+                    cmd->data[z] = es;
+                } else {
+                    const float f = (float)(z - (int)sp) / (float)((int)ep - (int)sp);
+                    int cur = (int)((float)ss + (float)((int)es - (int)ss) * f + 0.5f);
+                    cmd->data[z] = (uint8_t)(cur < 1 ? 1 : (cur > 8 ? 8 : cur));
+                }
+            }
+        } else {
+            /* Dynamic progressive tension tracking real analog trigger pull via SDK 1.00 FEEDBACK mode */
+            const float t = pull_01 < 0.0f ? 0.0f : (pull_01 > 1.0f ? 1.0f : pull_01);
+            int cur = (int)((float)ss + (float)((int)es - (int)ss) * t + 0.5f);
+            if (cur < 1) cur = 1;
+            if (cur > 8) cur = 8;
+            cmd->mode = 1;
+            cmd->data[0] = sp;
+            cmd->data[1] = (uint8_t)cur;
+        }
+    } else {
+        /* Fallback for VIBRATION if ever refused: mild FEEDBACK pulse */
+        cmd->mode = 1;
+        cmd->data[0] = ef->a > 9 ? 9 : ef->a;
+        cmd->data[1] = ef->b > 6 ? 6 : ef->b;
+    }
 }
 
-/* ---- the thread */
+static void light_apply(int32_t handle, int mode, const FeelRuntime *rt, int64_t now_ms) {
+    static int32_t on_handle = -1;
+    static uint32_t sent = ~0u;
+    if (!mode) {
+        if (on_handle == handle) (void)scePadResetLightBar(handle);
+        on_handle = -1;
+        sent = ~0u;
+        return;
+    }
+    uint8_t red = 0, green = 0, blue = 0;
+    int have = 0;
+    if (pulse_on && rt && rt->pot.out_light_valid) {
+        red = rt->pot.out_r; green = rt->pot.out_g; blue = rt->pot.out_b;
+        have = 1;
+    } else if (g_fallback_max > 0) {
+        const float part = (float)g_fallback_life / (float)g_fallback_max;
+        const float r = part >= 0.5f ? 2.0f * (1.0f - part) : 1.0f;
+        const float g = part >= 0.5f ? 1.0f : 2.0f * part;
+        const float br = (g_fallback_life <= 4 && hos_now_ns() - g_last_tap_ns < 500000000LL)
+                         ? (0.55f + 0.45f * sinf((float)(now_ms % 1000) * 0.006283185f)) : 1.0f;
+        red = (uint8_t)(r * br * 255.0f);
+        green = (uint8_t)(g * br * 200.0f);
+        blue = (uint8_t)(part >= 0.5f ? 20.0f * br : 0.0f);
+        have = 1;
+    }
+    if (!have) return;
+    const uint32_t want = ((uint32_t)red << 16) | ((uint32_t)green << 8) | blue;
+    if (want == sent && on_handle == handle) return;
+    sent = want;
+    on_handle = handle;
+    pad_player_light_bar(0, red, green, blue);
+}
+
+/* (2027-01-01, HAP4) A menu on the screen: the game's own pages and its quick menus (host/game_menu.c), or the Insert menu over the game. The game's pause flag, which Pulse of Time
+   goes by, does not cover them: the shield's weight and the slingshot's pull stayed on the triggers there. Both are free as long as the menu is up, and back right after it.
+   HOS_PS5_TRIGGERS_IN_MENUS=1: as before */
+int hos_game_menu_open(void);
+int hos_game_pause_pages(void);
+static int menu_up(void) {
+    static int keep = -1;
+    if (keep < 0) {
+        const char *e = getenv("HOS_PS5_TRIGGERS_IN_MENUS");
+        keep = e && atoi(e) > 0;
+    }
+    return !keep && (rx_option(1, 0) || hos_game_menu_open() || hos_game_pause_pages());
+}
+
+static void trigger_apply(int32_t handle, int on, FeelRuntime *rt, const PotInput *in, int64_t now_ms, int strength) {
+    static int32_t on_handle = -1;
+    static struct trigger_command sent_l2, sent_r2;
+    static int has_sent;
+
+    RenTriggerEffect want_l2 = {REN_TRIG_OFF, 0, 0, 0, 0};
+    RenTriggerEffect want_r2 = {REN_TRIG_OFF, 0, 0, 0, 0};
+
+    if (on && rt) {
+        if (g_slope_mode < 0) {
+            /* One-time probe of firmware support: mode 5 (SLOPE_FEEDBACK), then mode 4 (MULTIPLE_POSITION_FEEDBACK) */
+            struct trigger_param probe;
+            memset(&probe, 0, sizeof probe);
+            probe.which = 2;
+            probe.r2.mode = 5;
+            probe.r2.data[0] = 1; probe.r2.data[1] = 8; probe.r2.data[2] = 4; probe.r2.data[3] = 7;
+            const int rc5 = scePadSetTriggerEffect(handle, &probe);
+            int rc4 = -1;
+            if (rc5 == 0) {
+                g_slope_mode = 5;
+            } else {
+                memset(&probe, 0, sizeof probe);
+                probe.which = 2;
+                probe.r2.mode = 4;
+                static const uint8_t ramp[10] = {0, 4, 4, 5, 5, 6, 6, 7, 7, 7};
+                memcpy(probe.r2.data, ramp, 10);
+                rc4 = scePadSetTriggerEffect(handle, &probe);
+                g_slope_mode = (rc4 == 0) ? 4 : 1;
+            }
+            /* Immediately clear probe */
+            memset(&probe, 0, sizeof probe);
+            probe.which = 2;
+            (void)scePadSetTriggerEffect(handle, &probe);
+            hos_log("pad: trigger slope probe: %s (mode5=0x%08x mode4=0x%08x)",
+                    g_slope_mode == 5 ? "SLOPE_FEEDBACK" : g_slope_mode == 4 ? "MULTIPLE_POSITION_FEEDBACK" : "dynamic FEEDBACK",
+                    (unsigned)rc5, (unsigned)rc4);
+        }
+
+        const int quiet = (pulse_on && rt->pot.free_triggers) || menu_up();
+        if (pulse_on && !quiet) {
+            if (rt->pot.trig_l2_owns) want_l2 = rt->pot.trig_l2;
+            if (rt->pot.trig_r2_owns) want_r2 = rt->pot.trig_r2;
+        }
+        /* (HAP3) A trigger Pulse of Time has nothing for answers its side's vibration, as RenHDrum does it: while it is held, a sharp hit, a heavy one, an explosion.
+           From what the game sent, not from the voice coils' targets, and kept going while Pulse of Time has the trigger, so that it is up to date when its turn comes */
+        RenRawSample raw[2];
+        uint32_t pushes[2];
+        AcquireSRWLockExclusive(&value_lock);
+        memcpy(raw, rt->ren.latest, sizeof raw);
+        memcpy(pushes, rt->ren.pushes, sizeof pushes);
+        ReleaseSRWLockExclusive(&value_lock);
+        for (int side = 0; side < 2; side++) {
+            RenTriTrigger *t = &rt->tri[side];
+            if (in->buttons) ren_tri_note_action(t, (uint32_t)now_ms);
+            ren_tri_update(t, (uint32_t)now_ms, (int)((side ? in->r2 : in->l2) * 255.0f), &raw[side], pushes[side] != t->seen);
+            t->seen = pushes[side];
+        }
+        if (!quiet && strength > 0) {
+            if (!pulse_on || !rt->pot.trig_l2_owns) want_l2 = rt->tri[0].current;
+            if (!pulse_on || !rt->pot.trig_r2_owns) want_r2 = rt->tri[1].current;
+        }
+    }
+
+    struct trigger_param p;
+    memset(&p, 0, sizeof p);
+    p.which = 3; /* L2 + R2 */
+    encode_trigger_cmd(&p.l2, &want_l2, in ? in->l2 : 0.0f);
+    encode_trigger_cmd(&p.r2, &want_r2, in ? in->r2 : 0.0f);
+
+    if (has_sent && on_handle == handle &&
+        memcmp(&p.l2, &sent_l2, sizeof sent_l2) == 0 &&
+        memcmp(&p.r2, &sent_r2, sizeof sent_r2) == 0)
+        return;
+
+    int rc = scePadSetTriggerEffect(handle, &p);
+    if (rc < 0 && (p.l2.mode == 3 || p.r2.mode == 3)) {
+        /* If firmware ever rejects VIBRATION mode 3, fall back cleanly to FEEDBACK */
+        g_vib_ok = 0;
+        encode_trigger_cmd(&p.l2, &want_l2, in ? in->l2 : 0.0f);
+        encode_trigger_cmd(&p.r2, &want_r2, in ? in->r2 : 0.0f);
+        rc = scePadSetTriggerEffect(handle, &p);
+    }
+    static int logged, logged_aim;
+    if (rc < 0 && logged < 8) {
+        logged++;
+        hos_log("pad: trigger effect L2=%u R2=%u rc=0x%08x", p.l2.mode, p.r2.mode, (unsigned)rc);
+    } else if (rc == 0 && !logged_aim && rt && rt->pot.was_aiming && p.r2.mode != 0) {
+        logged_aim = 1;
+        hos_log("pad: aim trigger active: R2 mode=%u (%u,%u) L2 mode=%u (fov=%.1f child=%d ammo=%d)",
+                p.r2.mode, (unsigned)p.r2.data[0], (unsigned)p.r2.data[1], p.l2.mode,
+                rt->pot.snap_pub.fov_deg, rt->pot.snap_pub.is_child,
+                rt->pot.snap_pub.is_child ? rt->pot.snap_pub.seeds : rt->pot.snap_pub.arrows);
+    }
+    sent_l2 = p.l2;
+    sent_r2 = p.r2;
+    on_handle = handle;
+    has_sent = 1;
+}
+
+/* ---- Voice-coil audio port lifecycle ---- */
 
 static int32_t port = -1, port_user = -1, fine_handle = -1;
 static int port_tries;
@@ -229,10 +454,12 @@ static void port_close(const char *why) {
         (void)sceAudioOutClose(port);
         hos_log("pad: HD rumble off (%s): the two motors", why);
     }
-    port = -1, fine_plays = 0;
+    port = -1;
+    __atomic_store_n(&fine_plays, 0, __ATOMIC_RELEASE);
     if (fine_handle >= 0) (void)scePadSetVibrationMode(fine_handle, PAD_MOTORS);
     fine_handle = -1;
 }
+
 static int port_open(int32_t user, int32_t handle) {
     (void)sceAudioOutInit();
     port = sceAudioOutOpen(user, PORT_VIBRATION, 0, GRAIN, RATE, FORMAT_S16_STEREO);
@@ -243,70 +470,149 @@ static int port_open(int32_t user, int32_t handle) {
     }
     port_user = user;
     static const uint8_t still[2];
-    (void)scePadSetVibration(handle, still);   /* (the motors' last strength is not held) */
-    hos_log("pad: HD rumble on the voice coils (port %d, user %d, mode 0x%x)", (int)port, (int)user, (unsigned)scePadSetVibrationMode(handle, PAD_FINE));
-    fine_handle = handle, fine_plays = 1;
+    (void)scePadSetVibration(handle, still);
+    hos_log("pad: HD rumble on the voice coils (port %d, user %d, mode 0x%x)", (int)port, (int)user,
+            (unsigned)scePadSetVibrationMode(handle, PAD_FINE));
+    fine_handle = handle;
+    __atomic_store_n(&fine_plays, 1, __ATOMIC_RELEASE);
     return 1;
 }
+
+/* ---- Main feel thread: 100 Hz Pulse of Time / Triggers / LightBar + 48 kHz Voice-Coil synthesis ---- */
 
 static DWORD WINAPI feel_thread(void *unused) {
     (void)unused;
     static int16_t grain[2][2 * GRAIN];
-    static Coil coil[2];
     int which = 0, percent = 100, takes = 0, env[3] = {-2, -2, -2};
-    int64_t look = 0, retry = 0, ahead_from = 0, made = 0, quiet_from = 0;
+    int64_t look = 0, pot_next = 0, retry = 0, ahead_from = 0, made = 0, quiet_from = 0;
     int32_t user = -1, handle = -1;
+    FeelRuntime *rt = rt_ensure();
+    if (!rt) return 0;
+
     for (;;) {
         int64_t now = hos_now_ns();
+        const int64_t now_ms = now / 1000000LL;
+
         if (now >= look) {
-            look = now + 100000000;
-            fine_on = row(HOS_OPT_PAD_HD_RUMBLE, "HOS_PS5_HD_RUMBLE", &env[0]);
-            light_on = row(HOS_OPT_PAD_LIGHT, "HOS_PS5_LIGHT", &env[1]);
-            triggers_on = row(HOS_OPT_PAD_TRIGGERS, "HOS_PS5_TRIGGERS", &env[2]);
-            percent = rx_option(9, 100);   /* (Rumble strength) */
+            look = now + 100000000LL;
+            const int f_on = row_int(HOS_OPT_PAD_HD_RUMBLE, "HOS_PS5_HD_RUMBLE", &env[0], 1);
+            const int l_md = row_int(HOS_OPT_PAD_LIGHT, "HOS_PS5_LIGHT", &env[1], 2);
+            const int t_on = row_int(HOS_OPT_PAD_TRIGGERS, "HOS_PS5_TRIGGERS", &env[2], 1);
+            __atomic_store_n(&fine_on, f_on, __ATOMIC_RELAXED);
+            __atomic_store_n(&light_mode, l_md, __ATOMIC_RELAXED);
+            __atomic_store_n(&triggers_on, t_on, __ATOMIC_RELAXED);
+            percent = rx_option(9, 100);   /* Rumble strength 0..150 */
             percent = percent < 0 ? 0 : percent > 150 ? 150 : percent;
             if (!pad_player_ids(0, &user, &handle)) user = handle = -1;
-            if (!fine_on || user < 0) {
-                if (port >= 0) port_close(fine_on ? "no controller" : "the menu");
+            if (!f_on || user < 0) {
+                if (port >= 0) port_close(f_on ? "no controller" : "the menu");
                 port_tries = 0;
-            } else if (port >= 0 && user != port_user) port_close("another user");
-            else if (port >= 0 && handle != fine_handle) {   /* (the controller opened again, with its motors) */
+            } else if (port >= 0 && user != port_user) {
+                port_close("another user");
+            } else if (port >= 0 && handle != fine_handle) {
                 (void)scePadSetVibrationMode(handle, PAD_FINE);
                 fine_handle = handle;
             }
-            if (fine_on && user >= 0 && port < 0 && port_tries < 3 && now >= retry) {   /* (three times, 3 s apart; again once the row or the controller is) */
-                port_tries++, retry = now + 3000000000LL;
-                if (port_open(user, handle)) ahead_from = 0, takes = 0;
+            if (f_on && user >= 0 && port < 0 && port_tries < 3 && now >= retry) {
+                port_tries++;
+                retry = now + 3000000000LL;
+                if (port_open(user, handle)) {
+                    ahead_from = 0;
+                    takes = 0;
+                    AcquireSRWLockExclusive(&value_lock);
+                    ren_dsp_reset(&rt->ren);
+                    ReleaseSRWLockExclusive(&value_lock);
+                    pot_synth_reset(&rt->synth);
+                }
             }
         }
-        if (handle >= 0) light_step(handle, now), trigger_step(handle, now);
+
+        /* Grab live controller input & run Pulse of Time director at ~100 Hz */
+        PotInput in;
+        AcquireSRWLockShared(&input_lock);
+        in = g_input;
+        ReleaseSRWLockShared(&input_lock);
+
+        if (now >= pot_next) {
+            pot_next = now + 10000000LL; /* 10 ms = 100 Hz */
+            if (pulse_on) {
+                PotSnapshot snap;
+                AcquireSRWLockExclusive(&snap_lock);
+                snap = rt->pot.snap_pub;
+                /* Consume one-shot combat events exactly once */
+                rt->pot.snap_pub.hit_events = 0;
+                rt->pot.snap_pub.kill_fx = 0;
+                rt->pot.snap_pub.telegraph_event = 0;
+                rt->pot.snap_pub.enemy_blocked_event = 0;
+                ReleaseSRWLockExclusive(&snap_lock);
+                pot_update(&rt->pot, &snap, &in, &rt->synth, now_ms, fine_plays && percent > 0, triggers_on, light_mode);
+            }
+            if (handle >= 0) {
+                light_apply(handle, light_mode, rt, now_ms);
+                trigger_apply(handle, triggers_on, rt, &in, now_ms, percent);
+            }
+        }
+
         if (port < 0) {
-            hos_sleep_ns(light_on || triggers_on ? 20000000 : 100000000);
+            hos_sleep_ns(light_mode || triggers_on ? 10000000LL : 100000000LL);
             continue;
         }
-        float v[2][4];
-        take_values(v);
-        const int silent = strength(v[0]) + strength(v[1]) <= 0.0f && coil[0].amp[0] + coil[0].amp[1] + coil[1].amp[0] + coil[1].amp[1] <= 0.0f;
+
+        /* Speaker rumble ducking (wired from host/pad_speaker.c!) */
+        const float spk_duck = (float)hos_pad_speaker_rumble_percent() / 100.0f;
+        const float user_scale = (float)percent / 100.0f;
+        const float raw_att = pulse_on ? rt->pot.raw_rumble_att : 1.0f;
+
+        int silent;
+        AcquireSRWLockExclusive(&value_lock);
+        ren_dsp_set_duck(&rt->ren, spk_duck);
+        silent = ren_dsp_is_silent(&rt->ren, now_ms) && (!pulse_on || pot_synth_is_silent(&rt->synth));
+        if (!silent) {
+            ren_dsp_render(&rt->ren, now_ms, user_scale, raw_att, rt->ren_l, rt->ren_r, GRAIN);
+        }
+        ReleaseSRWLockExclusive(&value_lock);
+
         if (!silent) quiet_from = now;
-        if (silent && now - quiet_from > 2000000000LL) {   /* (nothing to play: nothing sent, the controller's radio rests) */
+        if (silent && now - quiet_from > 2000000000LL) {
             ahead_from = 0;
-            hos_sleep_ns(5000000);
+            hos_sleep_ns(5000000LL);
             continue;
         }
+
         int16_t *g = grain[which ^= 1];
-        coil_grain(&coil[0], v[0], percent, g), coil_grain(&coil[1], v[1], percent, g + 1);
+        if (silent) {
+            memset(g, 0, sizeof grain[0]);
+        } else {
+            if (pulse_on) {
+                pot_synth_render(&rt->synth, user_scale * spk_duck, rt->pot_l, rt->pot_r,
+                                 spk_accents_on ? rt->pot_spk : NULL, GRAIN);
+                if (spk_accents_on) hos_pad_speaker_add_accent(rt->pot_spk, GRAIN);
+                for (int i = 0; i < GRAIN; i++) {
+                    /* Blend RenHDrum native HD rumble + Pulse of Time procedural/audio layers with soft coil ceiling (0.80) */
+                    const float ml = tanhf(rt->ren_l[i] + rt->pot_l[i]);
+                    const float mr = tanhf(rt->ren_r[i] + rt->pot_r[i]);
+                    g[2 * i]     = (int16_t)(ml * 0.80f * 32767.0f);
+                    g[2 * i + 1] = (int16_t)(mr * 0.80f * 32767.0f);
+                }
+            } else {
+                for (int i = 0; i < GRAIN; i++) {
+                    g[2 * i]     = (int16_t)(rt->ren_l[i] * 0.80f * 32767.0f);
+                    g[2 * i + 1] = (int16_t)(rt->ren_r[i] * 0.80f * 32767.0f);
+                }
+            }
+        }
+
         const int rc = sceAudioOutOutput(port, g);
         if (rc < 0) {
             hos_log("pad: the HD rumble port took no sound (0x%08x)", (unsigned)rc);
             port_close("its port failed");
             continue;
         }
-        if (++takes == 200) port_tries = 0;   /* (a second of it: the port is sound) */
-        /* (the port keeps the time: it takes a grain when it has played one. One that did not wait would have this run away) */
+        if (++takes == 200) port_tries = 0;
         now = hos_now_ns();
-        if (!ahead_from || now - ahead_from > made + 50000000) ahead_from = now, made = 0;
-        made += (int64_t)GRAIN * 1000000000 / RATE;
-        if (made - (now - ahead_from) > 25000000) hos_sleep_ns(made - (now - ahead_from) - 15000000);
+        if (!ahead_from || now - ahead_from > made + 50000000LL) ahead_from = now, made = 0;
+        made += (int64_t)GRAIN * 1000000000LL / RATE;
+        if (made - (now - ahead_from) > 25000000LL) hos_sleep_ns(made - (now - ahead_from) - 15000000LL);
     }
     return 0;
 }
@@ -429,8 +735,9 @@ void hos_ps5_feel_poll(void) {
     }
     static int started, ask, env[3] = {-2, -2, -2};
     if (started || ask++ % 100) return;
-    if (!row(HOS_OPT_PAD_HD_RUMBLE, "HOS_PS5_HD_RUMBLE", &env[0]) && !row(HOS_OPT_PAD_LIGHT, "HOS_PS5_LIGHT", &env[1]) &&
-        !row(HOS_OPT_PAD_TRIGGERS, "HOS_PS5_TRIGGERS", &env[2])) return;
+    if (!row_int(HOS_OPT_PAD_HD_RUMBLE, "HOS_PS5_HD_RUMBLE", &env[0], 1) &&
+        !row_int(HOS_OPT_PAD_LIGHT, "HOS_PS5_LIGHT", &env[1], 2) &&
+        !row_int(HOS_OPT_PAD_TRIGGERS, "HOS_PS5_TRIGGERS", &env[2], 1)) return;
     started = 1;
     HANDLE t = CreateThread(NULL, 0, feel_thread, NULL, 0, NULL);
     if (t) CloseHandle(t);

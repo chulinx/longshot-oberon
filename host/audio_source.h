@@ -27,15 +27,15 @@ enum {
    metadata before it: it is found as the last name-like run in it). 0: none */
 typedef int (*AudioSourceRouteOf)(const char *archive, const char *asset);
 
-/* ---- the table: a BWAV's checksum -> its route (open addressing; the routed assets are a few hundred) */
-enum { AUDIO_SOURCE_SLOTS = 4096, AUDIO_SOURCE_MAX = AUDIO_SOURCE_SLOTS / 2 };
+/* ---- the table: a BWAV's checksum -> its route (open addressing; sized for voices, weapons, items, and UI) */
+enum { AUDIO_SOURCE_SLOTS = 32768, AUDIO_SOURCE_MAX = AUDIO_SOURCE_SLOTS / 2 };
 typedef struct {
     uint32_t crc[AUDIO_SOURCE_SLOTS];
     uint8_t cls[AUDIO_SOURCE_SLOTS];   /* (the route; 0: the slot is free) */
     int count, full;                   /* (full: assets left out because the table had no room) */
 } AudioSourceTable;
 
-static inline uint32_t audio_source_slot(uint32_t crc) { return (crc * 2654435761u) >> 20; }   /* (12 bits) */
+static inline uint32_t audio_source_slot(uint32_t crc) { return (crc * 2654435761u) >> 17; }   /* (15 bits) */
 
 /* Two assets with one checksum (the same sound in two languages) keep the first's route: they are routed alike. */
 static inline void audio_source_put(AudioSourceTable *t, uint32_t crc, int cls) {

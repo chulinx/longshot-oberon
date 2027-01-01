@@ -29,25 +29,48 @@ int hos_audio_source_trace(void);
 /* ---- the kinds of sounds: what they are in the player's archives, and where they are heard with the row at "Controller" ---- */
 #define GUIDE "Npc_Navi|Dm_Npc_Navi"
 #define INTERFACE "UI_Static*"
-typedef struct { int mode; const char *archive, *asset; int rumble; } RouteDef;
+typedef struct { int mode; const char *archive, *asset; int rumble; int group; } RouteDef;
+enum { RG_CORE = 0, RG_WEAPONS = 1, RG_VOICES = 2 };
 static const RouteDef route_def[] = {
-    { HOS_PAD_SPEAKER_ONLY, GUIDE, "*SE_Navi_Lock*", 100 },                                  /* (targeting) */
-    { HOS_PAD_SPEAKER_BOTH, GUIDE, "*SE_Navi_*", 100 },                                      /* (the guide's own sounds) */
-    { HOS_PAD_SPEAKER_ONLY, "NV_*_Custom_Navi*", "*", 100 },                                 /* (and calls) */
-    { HOS_PAD_SPEAKER_BOTH, "Ocarina", "*", 50 },
-    { HOS_PAD_SPEAKER_ONLY, "Armor_Child_AgonyStone", "*", 100 },
-    { HOS_PAD_SPEAKER_BOTH, "Fairy|RevivalFairy", "*", 100 },
-    { HOS_PAD_SPEAKER_ONLY, "Obj_Rupee*|Obj_Heart*|DropItem|Obj_Token_Gold|Obj_MagicJar_*", "*", 100 },
+    { HOS_PAD_SPEAKER_ONLY, GUIDE, "*SE_Navi_Lock*", 100, RG_CORE },                         /* (targeting) */
+    { HOS_PAD_SPEAKER_BOTH, GUIDE, "*SE_Navi_*", 100, RG_CORE },                             /* (the guide's own sounds) */
+    { HOS_PAD_SPEAKER_ONLY, "NV_*_Custom_Navi*", "*", 75, RG_CORE },                         /* (and calls) */
+    { HOS_PAD_SPEAKER_BOTH, "NV_*_Custom_*", "*", 65, RG_VOICES },                           /* (story character dialogue) */
+    { HOS_PAD_SPEAKER_BOTH, "NV_*", "*", 70, RG_VOICES },                                    /* (NPC dialogue voices) */
+    { HOS_PAD_SPEAKER_BOTH, "Ocarina", "*", 50, RG_CORE },
+    { HOS_PAD_SPEAKER_ONLY, "Armor_Child_AgonyStone", "*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_BOTH, "Fairy|RevivalFairy", "*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_ONLY, "Obj_Rupee*|Obj_Heart*|DropItem|Obj_Token_Gold|Obj_MagicJar_*", "*", 100, RG_CORE },
     { HOS_PAD_SPEAKER_ONLY, INTERFACE, "*SE_UI_PickUp_*|*SE_Sys_HeartRecover*|*SE_Sys_KeySmallGet*|*SE_Sys_BossKeyGet*"
-                                       "|*SE_Sys_PieceofHeart*|*SE_Sys_PeaceOfHeart*|*SE_Sys_HeartMax_Up*|*SE_Sys_MagicRecover*", 100 },
-    { HOS_PAD_SPEAKER_ONLY, "Player", "*SE_Sys_HeartAlert*", 100 },
-    { HOS_PAD_SPEAKER_ONLY, "Weapon_FishingRod|Weapon_Lure|Weapon_SinkingLure", "*", 100 },
-    { HOS_PAD_SPEAKER_ONLY, "Animal_Fish_*", "*Bite*|*Hooking*", 100 },
-    { HOS_PAD_SPEAKER_ONLY, "Weapon_Bottle_*", "*", 100 },
-    { HOS_PAD_SPEAKER_BOTH, "Item_*|Weapon_Range_*", "*", 100 },                             /* (what is held and shot with) */
-    { HOS_PAD_SPEAKER_ONLY, INTERFACE, "*SE_Sys_*|*SE_UI_*", 100 },                          /* (the menus) */
+                                       "|*SE_Sys_PieceofHeart*|*SE_Sys_PeaceOfHeart*|*SE_Sys_HeartMax_Up*|*SE_Sys_MagicRecover*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_ONLY, "Player", "*SE_Sys_HeartAlert*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_BOTH, "Weapon_Sword_Kokiri|Weapon_Sword_Master|Weapon_Sword_Biggoron|Weapon_Sword_BrokenGiant"
+                            "|Weapon_Hammer|Weapon_DekuStick|Weapon_Direct", "*", 100, RG_WEAPONS },
+    { HOS_PAD_SPEAKER_BOTH, "Weapon_Shield_Deku|Weapon_Shield_Hylian|Weapon_Shield_Mirror", "*", 100, RG_WEAPONS },
+    { HOS_PAD_SPEAKER_BOTH, "Player", "*SE_Player_AttackSwing*|*SE_Player_Adult_Giant_AttackSwing*|*SE_Player_SwordCharge*"
+                                      "|*SE_Player_JumpAttackGroundHit*|*SE_Player_Hit_Guard*|*SE_ReactionHit_Guard*"
+                                      "|*SE_Player_EquipmentNoise_GuardBreak*|*SE_Player_Weapon_*|*SE_Item_Bottle_*"
+                                      "|*SE_Item_Bomb_*|*SE_Player_OcarinaPlay*|*SE_Pl_OcarinaMove*", 100, RG_WEAPONS },
+    { HOS_PAD_SPEAKER_ONLY, "Weapon_FishingRod|Weapon_Lure|Weapon_SinkingLure", "*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_ONLY, "Animal_Fish_*", "*Bite*|*Hooking*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_ONLY, "Weapon_Bottle_*", "*", 100, RG_CORE },
+    { HOS_PAD_SPEAKER_BOTH, "Item_*|Weapon_Range_*", "*", 100, RG_CORE },                    /* (what is held and shot with) */
+    { HOS_PAD_SPEAKER_ONLY, INTERFACE, "*SE_Sys_*|*SE_UI_*", 100, RG_CORE },                 /* (the menus) */
 };
 #define NROUTES ((int)(sizeof route_def / sizeof route_def[0]))
+
+static int route_group_on(int group) {
+    static int voices = -1, weapons = -1;
+    if (group == RG_VOICES) {
+        if (voices < 0) voices = !getenv("HOS_PS5_SPEAKER_VOICES") || env_on("HOS_PS5_SPEAKER_VOICES");
+        return voices;
+    }
+    if (group == RG_WEAPONS) {
+        if (weapons < 0) weapons = !getenv("HOS_PS5_SPEAKER_WEAPONS") || env_on("HOS_PS5_SPEAKER_WEAPONS");
+        return weapons;
+    }
+    return 1;
+}
 
 static int wildcard(const char *p, const char *s) {
     if (!*p) return !*s;
@@ -80,12 +103,14 @@ static int pat_match(const char *pat, const char *s) {
 /* the route whose archive and asset patterns match (1 to NROUTES), regardless of its row's mode; 0 none */
 int hos_ps5_route_of(const char *archive, const char *asset) {
     for (int i = 0; i < NROUTES; i++)
-        if (pat_match(route_def[i].archive, archive) && pat_match(route_def[i].asset, asset)) return i + 1;
+        if (route_group_on(route_def[i].group) && pat_match(route_def[i].archive, archive) &&
+            pat_match(route_def[i].asset, asset))
+            return i + 1;
     return 0;
 }
 int hos_ps5_route_wants(const char *archive) {
     for (int i = 0; i < NROUTES; i++)
-        if (pat_match(route_def[i].archive, archive)) return 1;
+        if (route_group_on(route_def[i].group) && pat_match(route_def[i].archive, archive)) return 1;
     return 0;
 }
 /* Where a route is heard now. The menu's Controller speaker: 1 as the table has it, 2 the TV plays all of them too */

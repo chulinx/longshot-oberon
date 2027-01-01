@@ -27,11 +27,16 @@ int sceAudioOutSetMixLevelPadSpk(int32_t port, uint32_t level);
 #define PAD_GRAIN 256
 #define RING 16384            /* samples (341 ms) */
 #define PRIME 1024            /* samples before the stream starts (21 ms) */
+#define ACCENT_RING 4096      /* subtle tactile accent ring (85 ms) */
 
 static int16_t ring[RING];
 static volatile uint32_t ring_w, ring_r;
+static float accent_ring[ACCENT_RING];
+static volatile uint32_t accent_w, accent_r;
 static volatile LONG enabled = 1, port_open, thread_started, closing;
 static volatile LONG volume = 100, sync_ms = 0;
+static volatile int quiet_pct = 100;
+static volatile int64_t quiet_until_ns;
 static int32_t port = -1;
 static HANDLE thread;
 
@@ -198,8 +203,32 @@ int hos_pad_speaker_mode(int route) { return hos_ps5_route_mode(route); }
 int hos_pad_speaker_route_rumble(int route) { return hos_ps5_route_rumble(route); }
 int hos_pad_speaker_headphones_all(void) { return 0; }
 void hos_pad_speaker_write_stereo(const int16_t *pcm, int frames, int channels) { (void)pcm, (void)frames, (void)channels; }
-void hos_pad_speaker_quiet_seen(int percent) { (void)percent; }
-int hos_pad_speaker_rumble_percent(void) { return 100; }
+void hos_pad_speaker_quiet_seen(int percent) {
+    if (percent < 20) percent = 20;
+    if (percent >= 100) return;
+    const int64_t now = hos_now_ns();
+    const int cur = __atomic_load_n(&quiet_pct, __ATOMIC_RELAXED);
+    const int64_t until = __atomic_load_n(&quiet_until_ns, __ATOMIC_RELAXED);
+    if (now >= until || percent < cur) __atomic_store_n(&quiet_pct, percent, __ATOMIC_RELAXED);
+    __atomic_store_n(&quiet_until_ns, now + 180000000LL, __ATOMIC_RELEASE); /* 180 ms hold across note/voice gaps */
+}
+int hos_pad_speaker_rumble_percent(void) {
+    if (!__atomic_load_n(&port_open, __ATOMIC_ACQUIRE)) return 100;
+    if (hos_now_ns() >= __atomic_load_n(&quiet_until_ns, __ATOMIC_ACQUIRE)) return 100;
+    const int p = __atomic_load_n(&quiet_pct, __ATOMIC_RELAXED);
+    return p < 20 ? 20 : p > 100 ? 100 : p;
+}
+void hos_pad_speaker_add_accent(const float *mono, int frames) {
+    if (!mono || frames <= 0 || !__atomic_load_n(&port_open, __ATOMIC_ACQUIRE)) return;
+    uint32_t w = __atomic_load_n(&accent_w, __ATOMIC_RELAXED);
+    const uint32_t r = __atomic_load_n(&accent_r, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < frames; i++) {
+        if (w - r >= ACCENT_RING) break;
+        accent_ring[w & (ACCENT_RING - 1)] = mono[i];
+        w++;
+    }
+    __atomic_store_n(&accent_w, w, __ATOMIC_RELEASE);
+}
 void hos_pad_speaker_shutdown(void) { InterlockedExchange(&closing, 1); }
 
 int hos_pad_speaker_tv_delay(void) {
@@ -212,13 +241,25 @@ void hos_pad_speaker_write(const float *mono, int frames) {
     const float scale = speaker_scale();
     uint32_t w = __atomic_load_n(&ring_w, __ATOMIC_RELAXED);
     const uint32_t r = __atomic_load_n(&ring_r, __ATOMIC_ACQUIRE);
+    uint32_t ar = __atomic_load_n(&accent_r, __ATOMIC_RELAXED);
+    const uint32_t aw = __atomic_load_n(&accent_w, __ATOMIC_ACQUIRE);
+    if (aw - ar > ACCENT_RING - 256) ar = aw - 256;
     for (int i = 0; i < frames; i++) {
         if (w - r >= RING) break;   /* full: drop (a stall elsewhere) */
-        float a = mono[i] * scale;
-        if (a != a) a = 0;
+        float g_sample = mono[i];
+        if (g_sample != g_sample) g_sample = 0.0f;
+        /* Mix optional subtle tactile accents at low priority (ducked whenever game voice/audio is present) */
+        float acc = 0.0f;
+        if (ar != aw) {
+            acc = accent_ring[ar & (ACCENT_RING - 1)];
+            ar++;
+            if (fabsf(g_sample) > 0.03f) acc *= 0.25f;
+        }
+        const float a = (g_sample + acc) * scale;
         const int v = (int)(shape_sample(a) * 32767.0f);
         ring[w & (RING - 1)] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
         w++;
     }
+    __atomic_store_n(&accent_r, ar, __ATOMIC_RELEASE);
     __atomic_store_n(&ring_w, w, __ATOMIC_RELEASE);
 }

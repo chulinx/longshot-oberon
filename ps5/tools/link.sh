@@ -43,6 +43,14 @@ stub libSceAgcDriver vendor/ps5/sdk/stubs/agc_driver_canary_link_stub.c
 # ps5/stubs/, after PS5_Grapnel's and PS5_RetroArch's. The eboot then imports the system's libSceAudioIn
 cc -std=c11 -O2 -fPIC -c "$root/ps5/stubs/libSceAudioIn_link_stub.c" -o "$work/link/obj/libSceAudioIn_stub.o"
 "$sdk/bin/prospero-lld" --shared -soname libSceAudioIn.prx -o "$work/link/stubs/libSceAudioIn.so" "$work/link/obj/libSceAudioIn_stub.o"
+# (VRR2) The console's VideoOut library has two calls that the SDK's stub of it does not name (the variable refresh, system software 5.02 and later): a stub with the
+# SDK's names and those two, so that host/ps5/present_ps5.c's references to them become imports. As client-ps5's link-title.sh adds them.
+{
+    "$sdk/bin/llvm-nm" -D --defined-only "$sdk/target/lib/libSceVideoOut.so" 2>/dev/null | awk '{ print $NF }'
+    printf '%s\n' sceVideoOutVrrUnpegFromFixedRate sceVideoOutVrrPegToFixedRate
+} | sort -u | awk '/^[A-Za-z_][A-Za-z0-9_]*$/ { printf "void %s(void) {}\n", $0 }' > "$work/link/obj/libSceVideoOut_stub.c"
+cc -std=c11 -O2 -fPIC -c "$work/link/obj/libSceVideoOut_stub.c" -o "$work/link/obj/libSceVideoOut_stub.o"
+"$sdk/bin/prospero-lld" --shared -soname libSceVideoOut.sprx -o "$work/link/stubs/libSceVideoOut.so" "$work/link/obj/libSceVideoOut_stub.o"
 # (base PS5) the heap by caller (host/ps5/heap_prof.c): the platform heap's wraps (heap_wrap.o in libps5platform.a) renamed
 # ps5w_*, and host/ps5/heap_prof.c's __wrap_* in front of them. With all twelve defined by the objects, the archive's own
 # heap_wrap.o is never pulled in
@@ -75,6 +83,7 @@ radv_link_flags+=(--wrap=ps5p_heap_map --wrap=ps5p_heap_unmap --wrap=ps5_heap_st
 radv_link_flags+=(--wrap=radv_ps5_memory_free)   # (DF1: host/ps5/win32_ps5.c)
 radv_link_flags+=(--wrap=radv_ps5_queue_poll --wrap=radv_ps5_queue_wait_seq)   # (SEQ1: host/ps5/win32_ps5.c)
 radv_link_flags+=(--wrap=sceVideoOutOpen --wrap=sceVideoOutSetBufferAttribute2 --wrap=sceVideoOutRegisterBuffers2)   # (HDR1: host/ps5/hdr_ps5.c)
+radv_link_flags+=(--wrap=sceVideoOutSubmitFlip --wrap=sceVideoOutConfigureOutput --wrap=sceVideoOutWaitVblank)   # (FG120F, VRR2: host/ps5/present_ps5.c)
 # (base PS5) native thread-local storage (ps5/build.py PS5_NATIVE_TLS, on unless 0): the layout with a PT_TLS header and
 # .tdata inside the data segment's stored bytes (ps5/tools/ps5-pie-tls.ld says why); PS5_Vulkan's own layout otherwise
 case ${PS5_NATIVE_TLS:-1} in
@@ -93,6 +102,7 @@ link() {
     "$ffmpeg/lib/libavcodec.a" "$ffmpeg/lib/libswscale.a" "$ffmpeg/lib/libavutil.a" "$ffmpeg/lib/libdav1d.a" \
     "$deps/zstd/lib/libzstd.a" \
     "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so" "$work/link/stubs/libSceAudioIn.so" \
+    "$work/link/stubs/libSceVideoOut.so" \
     "${radv_link_inputs[@]}" \
     --as-needed "$sdk"/target/lib/*.so
 }
@@ -100,7 +110,7 @@ link() {
 link ${PS5_LINK_EXTRA:-}
 # What the modules a title loads export: the SDK's stubs but libkernel_sys's and libScePosixForWebKit's, and AGC's.
 for library in "$sdk"/target/lib/*.so "$work/link/stubs/libSceAgc.so" "$work/link/stubs/libSceAgcDriver.so" \
-        "$work/link/stubs/libSceAudioIn.so"; do
+        "$work/link/stubs/libSceAudioIn.so" "$work/link/stubs/libSceVideoOut.so"; do
     case ${library##*/} in libkernel_sys.so | libScePosixForWebKit.so) continue ;; esac
     "$sdk/bin/llvm-nm" -D --defined-only "$library" 2>/dev/null | awk '{ print $NF }'
 done | sort -u > "$work/link/exported.txt"
@@ -146,7 +156,8 @@ if zero > limit:
 PYEOF
 "$tool" link --in "$work/link/llvm-pie.elf" --out "$work/eboot.elf.new" \
     --stub-dir "$sdk/target/lib" --stub "$work/link/stubs/libSceAgc.so" \
-    --stub "$work/link/stubs/libSceAgcDriver.so" --stub "$work/link/stubs/libSceAudioIn.so" --module-sdk 0x02000009 \
+    --stub "$work/link/stubs/libSceAgcDriver.so" --stub "$work/link/stubs/libSceAudioIn.so" \
+    --stub "$work/link/stubs/libSceVideoOut.so" --module-sdk 0x02000009 \
     --companion-sdk 0x08050001 --file-name eboot.elf
 title_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["titleId"])' "$param")
 app="$root/dist/$title_id"

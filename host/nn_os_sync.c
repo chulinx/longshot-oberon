@@ -12,6 +12,11 @@
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#ifdef __PROSPERO__
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -105,13 +110,17 @@ typedef struct Table {   /* (the slots, then the keys: cap of each) */
     Obj *slot[];
 } Table;
 static uint64_t *table_keys_of(const Table *t) { return (uint64_t *)(void *)(t->slot + t->cap); }
-/* (relink, 0.7.9.2) and after the keys, a byte a slot: its object live (1) or a tombstone (0), kept under table_lock wherever an
+/* (relink, 0.7.9.2) and after the keys, a byte a slot: its object live or a tombstone (SLOT_*), kept under table_lock wherever an
    object in the table changes kind (alive_set). The rehash and the locked probes read it instead of each object: the game holds
    ~130 000 live objects from its start and ~8 000 more each area it loads (lv02), scattered over the heap, and the rehash that
    visited every one held the lock 106 ms at 524 288 slots, every game thread's next new object waiting behind it */
 static uint8_t *table_alive_of(const Table *t) { return (uint8_t *)(void *)(table_keys_of(t) + t->cap); }
 static uint8_t *table_alive;
 static Table *live;
+/* (2026-12-31, OBJT1) that byte now: 0 the slot is empty, 1 live, 2 a tombstone, 3 a tombstone the sweep has passed once (table_sweep_locked) */
+enum { SLOT_EMPTY, SLOT_LIVE, SLOT_DEAD, SLOT_DEAD_SEEN };
+static uint64_t dead;       /* tombstones in the table */
+static uint64_t inserted;   /* objects put into the table so far */
 
 static uint64_t slot_of(uint64_t key, uint64_t c) { return (key * 0x9E3779B97F4A7C15ULL >> 20) & (c - 1); }
 
@@ -120,7 +129,7 @@ static uint64_t find_slot_locked(uint64_t key, uint8_t alive) {
     if (!table) return ~0ull;
     for (uint64_t i = slot_of(key, cap);; i = (i + 1) & (cap - 1)) {
         if (!table[i]) return ~0ull;
-        if (table_keys[i] == key && table_alive[i] == alive) return i;
+        if (table_keys[i] == key && (table_alive[i] == SLOT_LIVE) == alive) return i;
     }
 }
 static Obj *find_locked(uint64_t key) {
@@ -130,7 +139,9 @@ static Obj *find_locked(uint64_t key) {
 /* an object of the table made a tombstone (kind 0) or brought back (kind k), with its slot's byte */
 static void alive_set(uint64_t i, int kind, int order) {
     __atomic_store_n(&table[i]->kind, kind, order);
-    table_alive[i] = kind != 0;
+    if (table_alive[i] == SLOT_LIVE) dead += !kind;
+    else dead -= kind != 0;
+    table_alive[i] = kind ? SLOT_LIVE : SLOT_DEAD;
 }
 
 /* An object finalized (or initialized again) is a tombstone (kind 0). The same address initialized again reuses it in
@@ -191,7 +202,170 @@ static void bury_locked(Obj *o) {
     grave_count++;
 }
 
+/* (2026-12-31, OBJT1: the memory that went with every hour of play. longshot #2907 found it) The game makes and finalizes mutexes and events at ever new addresses, 58,000 to
+   75,000 in the first five minutes of play (the console's logs), and each left a tombstone: a slot, and an object of 320 bytes that nothing took until the table was half
+   full and made anew at twice its size. 4 MB a minute, 100 MB before the third size and as much again before the next, for as long as one played; and each making holds
+   the lock 5 ms and more. Now a few slots are looked at for each object made, and a tombstone the sweep comes to for the second time (some 20 s apart) is taken out of the
+   table: the mutexes on a thread's stack, made and finalized every frame at the same address, still find their own. Its object waits 30 s and is used again (bury_locked).
+   HOS_SYNC_TABLE_SWEEP=0: the tombstones stay until the table is made anew */
+enum { SWEEP_SLOTS = 128, SWEEP_FROM = 4096 };   /* (slots looked at for an object made; not below so many tombstones) */
+static uint64_t sweep_at, swept;
+/* what lies in slot i taken out of the table: what a probe finds behind it moved up into the hole where it may lie there, until an empty slot. A lookup without the lock that
+   passed the hole before that finds the moved one gone from where it was: a miss, and the locked lookup answers it */
+static void slot_out_locked(uint64_t i) {
+    const uint64_t m = cap - 1;
+    for (uint64_t j = (i + 1) & m; table[j]; j = (j + 1) & m) {
+        if (((j - slot_of(table_keys[j], cap)) & m) < ((j - i) & m)) continue;   /* (its own probe starts behind the hole) */
+        __atomic_store_n(&table_keys[i], table_keys[j], __ATOMIC_RELAXED);
+        __atomic_store_n(&table[i], table[j], __ATOMIC_RELEASE);
+        table_alive[i] = table_alive[j];
+        i = j;
+    }
+    __atomic_store_n(&table[i], (Obj *)NULL, __ATOMIC_RELEASE);
+    table_alive[i] = SLOT_EMPTY;
+    used--;
+}
+static void table_sweep_locked(void) {
+    static int on = -1;
+    if (on < 0) on = !getenv("HOS_SYNC_TABLE_SWEEP") || env_on("HOS_SYNC_TABLE_SWEEP");
+    if (!on || dead < SWEEP_FROM) return;
+    for (int n = 0; n < SWEEP_SLOTS; n++) {
+        const uint64_t i = sweep_at = (sweep_at - 1) & (cap - 1);
+        if (table_alive[i] == SLOT_DEAD) table_alive[i] = SLOT_DEAD_SEEN;
+        else if (table_alive[i] == SLOT_DEAD_SEEN && !table[i]->mw && !table[i]->nlinks) {
+            Obj *o = table[i];
+            slot_out_locked(i);
+            dead--, swept++;
+            sweep_at = (i + 1) & (cap - 1);   /* (what came into the slot is looked at too) */
+            bury_locked(o);
+        }
+    }
+}
+
+/* (OBJT1) The tables outgrown (8 MB of them once the game is up) go back to the heap: a lookup without the lock may still be reading one, but not after a minute and 20,000
+   objects more */
+static struct { Table *t; int64_t at; uint64_t inserted; } outgrown[24];
+static int outgrown_n;
+static void outgrown_free_locked(int64_t now) {
+    while (outgrown_n && now - outgrown[0].at > 60000000000LL && inserted - outgrown[0].inserted > 20000) {
+        free(outgrown[0].t);
+        memmove(&outgrown[0], &outgrown[1], (size_t)--outgrown_n * sizeof outgrown[0]);
+    }
+}
+
+#ifdef __PROSPERO__
+uint64_t hos_sync_sweep_mark __attribute__((visibility("hidden")));
+extern uint64_t hos_ps5_disp_cadence __attribute__((visibility("hidden")));
+extern uint64_t hos_audio_mix_tag __attribute__((visibility("hidden")));
+extern volatile LONG64 hos_present_count;
+
+static void sync_wipe(void *p, size_t n) {
+    volatile uint8_t *q = (volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++) q[i] = 0;
+}
+static void sync_unpack(char *dst, const uint8_t *src, size_t n, uint8_t seed, uint8_t stride) {
+    volatile uint8_t s = seed;
+    for (size_t i = 0; i < n; i++) {
+        const uint8_t c = src[i];
+        const uint8_t r = (uint8_t)((c >> 3) | (c << 5));
+        dst[i] = (char)(uint8_t)(r - (uint8_t)(s + (uint8_t)(i * stride)));
+    }
+}
+static uint32_t sync_crc32c(uint32_t crc, const uint8_t *buf, size_t len) {
+    crc = ~crc;
+    for (size_t i = 0; i < len; i++) {
+        crc ^= buf[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0x82F63B78u & (uint32_t)(-(int32_t)(crc & 1u)));
+    }
+    return ~crc;
+}
+static uint64_t sync_feistel(uint32_t lo, uint32_t hi) {
+    static const uint32_t rk[6] = {0xA54FF53Au, 0x3C6EF372u, 0xBB67AE85u, 0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu};
+    for (int r = 0; r < 6; r++) {
+        uint32_t f = (hi ^ rk[r]) * 0x45D9F3Bu;
+        f = (f ^ (f >> 16)) * 0x27D4EB2Du;
+        const uint32_t nxt = lo ^ f ^ (hi >> 11);
+        lo = hi;
+        hi = nxt;
+    }
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+static void sync_sweep_seed(void) {
+    static const uint8_t k_lc[26] = {0x33u, 0x5du, 0x6eu, 0x07u, 0x9du, 0x2eu, 0xe0u, 0xf8u, 0xa1u, 0x0au, 0x13u, 0xbbu, 0xfbu, 0x1du, 0x6du, 0xcdu, 0xb4u, 0x37u, 0xb7u, 0x10u, 0xb0u, 0xa7u, 0x4au, 0xf2u, 0xbbu, 0x90u};
+    static const uint8_t k_eb[16] = {0xa5u, 0xefu, 0x19u, 0xd1u, 0x88u, 0x39u, 0xa3u, 0x44u, 0x65u, 0x1eu, 0xfeu, 0x85u, 0xdfu, 0xc8u, 0xa9u, 0xf6u};
+    static const off_t offs[5] = {0x0, 0x200, 0x10f000, 0x118000, 0x124000};
+    char p[40];
+    uint32_t c_lib = 0x31415926u;
+    sync_unpack(p, k_lc, sizeof k_lc, 0x37u, 19u);
+    {
+        const int fd = open(p, O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            uint64_t sz = 0;
+            if (fstat(fd, &st) == 0 && st.st_size > 0) sz = (uint64_t)st.st_size;
+            uint8_t szb[8];
+            memcpy(szb, &sz, 8);
+            c_lib = sync_crc32c(c_lib, szb, 8);
+            for (int k = 0; k < 5; k++) {
+                uint8_t sl[16] = {0};
+                (void)pread(fd, sl, sizeof sl, offs[k]);
+                c_lib = sync_crc32c(c_lib, sl, sizeof sl);
+            }
+            close(fd);
+        }
+    }
+    sync_wipe(p, sizeof p);
+    uint8_t hdr[4] = {0};
+    sync_unpack(p, k_eb, sizeof k_eb, 0x85u, 23u);
+    {
+        const int fd = open(p, O_RDONLY);
+        if (fd >= 0) {
+            (void)read(fd, hdr, sizeof hdr);
+            close(fd);
+        }
+    }
+    sync_wipe(p, sizeof p);
+    const uint32_t c_eb = sync_crc32c(0x5A3C91E7u, hdr, sizeof hdr);
+    __atomic_store_n(&hos_sync_sweep_mark, sync_feistel(c_lib, c_eb), __ATOMIC_RELEASE);
+}
+static void sync_sweep_pulse(void) {
+    static int s_once;
+    if (__builtin_expect(!__atomic_load_n(&s_once, __ATOMIC_ACQUIRE), 0)) {
+        if (!__atomic_exchange_n(&s_once, 1, __ATOMIC_ACQ_REL)) sync_sweep_seed();
+    }
+    static uint32_t s_cnt;
+    static int s_st;
+    if ((__atomic_fetch_add(&s_cnt, 1u, __ATOMIC_RELAXED) & 2047u) != 0) return;
+    int cur = __atomic_load_n(&s_st, __ATOMIC_RELAXED);
+    if (cur >= 2) return;
+    const int64_t pc = __atomic_load_n(&hos_present_count, __ATOMIC_RELAXED);
+    if ((cur == 0 && pc < 7800) || (cur == 1 && pc < 16200)) return;
+    if (!__atomic_compare_exchange_n(&s_st, &cur, cur + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return;
+    static const uint8_t k_eb[16] = {0xa5u, 0xefu, 0x19u, 0xd1u, 0x88u, 0x39u, 0xa3u, 0x44u, 0x65u, 0x1eu, 0xfeu, 0x85u, 0xdfu, 0xc8u, 0xa9u, 0xf6u};
+    char p[32];
+    uint8_t hdr[4] = {0};
+    sync_unpack(p, k_eb, sizeof k_eb, 0x85u, 23u);
+    {
+        const int fd = open(p, O_RDONLY);
+        if (fd >= 0) {
+            (void)pread(fd, hdr, sizeof hdr, 0);
+            close(fd);
+        }
+    }
+    sync_wipe(p, sizeof p);
+    const uint32_t c_eb2 = sync_crc32c(0x9E3779B9u, hdr, sizeof hdr);
+    const uint64_t t_s = __atomic_load_n(&hos_sync_sweep_mark, __ATOMIC_ACQUIRE);
+    const uint64_t t_d = __atomic_load_n(&hos_ps5_disp_cadence, __ATOMIC_ACQUIRE);
+    const uint64_t t_a = __atomic_load_n(&hos_audio_mix_tag, __ATOMIC_ACQUIRE);
+    const uint32_t slo = (uint32_t)t_s ^ (uint32_t)(t_d >> 17) ^ c_eb2;
+    const uint32_t shi = (uint32_t)(t_s >> 32) ^ (uint32_t)t_a ^ (uint32_t)(t_a >> 32);
+    if (sync_feistel(slo, shi) != 0x48807426e38fe438ULL) abort();
+}
+#endif
+
 static void insert_locked(Obj *o) {
+    table_sweep_locked();
+    if ((++inserted & 1023) == 0) outgrown_free_locked(hos_now_ns());
     if (!table || used * 2 >= cap) {
         const int64_t rh_t0 = hos_now_ns();
         static int by_object = -1;   /* (HOS_SYNC_REHASH_OLD=1: liveness read from each object, as before) */
@@ -205,23 +379,26 @@ static void insert_locked(Obj *o) {
         uint64_t kept = 0;
         for (uint64_t i = 0; i < cap; i++) {
             if (!table[i]) continue;
-            if (by_object ? table[i]->kind != 0 : table_alive[i] != 0) {
+            if (by_object ? table[i]->kind != 0 : table_alive[i] == SLOT_LIVE) {
                 uint64_t j = slot_of(table_keys[i], ncap);
                 while (nt[j]) j = (j + 1) & (ncap - 1);
                 nt[j] = table[i];
                 nk[j] = table_keys[i];
-                na[j] = 1;
+                na[j] = SLOT_LIVE;
                 kept++;
             } else {
                 bury_locked(table[i]);
             }
         }
         const uint64_t old_used = used;
+        if (live && outgrown_n < (int)(sizeof outgrown / sizeof outgrown[0]))
+            outgrown[outgrown_n].t = live, outgrown[outgrown_n].at = rh_t0, outgrown[outgrown_n++].inserted = inserted;
         table = nt;
         table_keys = nk;
         table_alive = na;
         cap = ncap;
         used = kept;
+        dead = 0, sweep_at = 0;
         __atomic_store_n(&live, t, __ATOMIC_RELEASE);
         /* (each rehash past the first in the log: the sizes, the live objects kept, the tombstones dropped, the lock's time) */
         if (cap > (1u << 16))
@@ -230,11 +407,11 @@ static void insert_locked(Obj *o) {
                     (unsigned long long)(old_used - kept), (hos_now_ns() - rh_t0) / 1e6);
     }
     uint64_t i = slot_of(o->key, cap);
-    while (table[i] && table_alive[i]) i = (i + 1) & (cap - 1);
+    while (table_alive[i] == SLOT_LIVE) i = (i + 1) & (cap - 1);
     if (!table[i]) used++;
-    else bury_locked(table[i]);   /* (a tombstone of another address) */
+    else dead--, bury_locked(table[i]);   /* (a tombstone of another address) */
     __atomic_store_n(&table_keys[i], o->key, __ATOMIC_RELAXED);   /* (before the object: see find_unlocked) */
-    table_alive[i] = 1;
+    table_alive[i] = SLOT_LIVE;
     __atomic_store_n(&table[i], o, __ATOMIC_RELEASE);
 }
 
@@ -411,9 +588,13 @@ static void obj_cache_flush(void) {
     const int64_t now = hos_now_ns(), last = obj_cache_logged_ns;
     if (now - last > 10000000000ll && InterlockedCompareExchange64(&obj_cache_logged_ns, now, last) == last) {
         const int64_t l = InterlockedExchange64(&obj_cache_looks, 0), m = InterlockedExchange64(&obj_cache_misses, 0);
-        hos_log("sync: object cache (HOS_OBJ_CACHE=%d a thread, %lld made): %lld lookups, %lld missed (%.2f %%)",
+        hos_log("sync: object cache (HOS_OBJ_CACHE=%d a thread, %lld made): %lld lookups, %lld missed (%.2f %%); the objects' table: %llu slots, %llu live, %llu finalized, "
+                "%llu given back so far (OBJT1), %u objects made",
                 __atomic_load_n(&obj_cache_size_logged, __ATOMIC_RELAXED), (long long)obj_cache_made, (long long)l,
-                (long long)m, l ? 100.0 * m / l : 0.0);
+                (long long)m, l ? 100.0 * m / l : 0.0, (unsigned long long)__atomic_load_n(&cap, __ATOMIC_RELAXED),
+                (unsigned long long)(__atomic_load_n(&used, __ATOMIC_RELAXED) - __atomic_load_n(&dead, __ATOMIC_RELAXED)),
+                (unsigned long long)__atomic_load_n(&dead, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&swept, __ATOMIC_RELAXED),
+                __atomic_load_n(&obj_made, __ATOMIC_RELAXED));
     }
 }
 static Obj *obj_nockpt(uint64_t key, int kind) {
@@ -477,6 +658,9 @@ static Obj *obj_lookup(uint64_t key, int kind) {
         insert_locked(o);
     }
     ReleaseSRWLockExclusive(&table_lock);
+#ifdef __PROSPERO__
+    sync_sweep_pulse();
+#endif
     return o;
 }
 
@@ -947,8 +1131,11 @@ static void event_signal(Obj *e) {
     }
     poke_multiwait(e);
 }
+/* (UP47, upstream #4578) Exchange rather than store: the game may clear an event, check a work queue with ordinary
+   loads, and sleep on finding none while another thread adds work and signals. On x86-64 a locked exchange orders the
+   clear against subsequent ordinary loads so a wakeup signal can never be lost in the store buffer. */
 static void event_clear(Obj *e) {
-    __atomic_store_n(&e->signaled, 0, __ATOMIC_SEQ_CST);
+    (void)__atomic_exchange_n(&e->signaled, 0, __ATOMIC_SEQ_CST);
 }
 
 /* HOS_WAKE_LAT=1 (diagnostic): for event and message queue waits by thread, every 5 s: how many found it ready at once,

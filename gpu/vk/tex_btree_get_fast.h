@@ -227,6 +227,7 @@ private:
                         ++j;
                     } else {
                         lf.items[j].lo = hi;
+                        if (j == 0) lf.min_lo = hi;   // (longshot #3679: newest() picks a leaf by it. Left at the old start, a newer write before it read as none, and a texture kept stale texels)
                     }
                 } else if (lf.items[j].lo == hi && lf.items[j].value == value) {
                     hi = lf.items[j].end;
@@ -273,6 +274,7 @@ private:
                                 ++k;
                             } else {
                                 nf.items[k].lo = hi;
+                                if (k == 0) nf.min_lo = hi;   // (as above)
                             }
                         } else if (nf.items[k].lo == hi && nf.items[k].value == value) {
                             hi = nf.items[k].end;

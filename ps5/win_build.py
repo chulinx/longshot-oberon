@@ -13,6 +13,7 @@ import ctypes
 import glob
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TITLE_ID = "PPSA93339"
-VERSION = "4.6.0"
+VERSION = "4.7.0"
 EXEFS_SHA256 = {
     "main": "2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de",
     "main.npdm": "94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7",
@@ -58,22 +59,41 @@ def sha256(path):
     return h.hexdigest()
 
 
+def crashed(code):
+    """(2026-12-31, CRASH1) whether a program ended by a fault: on Windows an access violation, a broken heap, an illegal instruction and the like, elsewhere a
+    signal of that kind. Not Ctrl+C, a missing DLL or a program's own exit code"""
+    return code in (0xC0000005, 0xC000001D, 0xC0000094, 0xC0000096, 0xC00000FD, 0xC0000374, 0xC0000409, 0x80000003) or -code in (4, 5, 6, 7, 8, 10, 11)
+
+
 def run(log_name, cmd, env=None):
-    """quiet while it works (a dot a minute), the end of its log when it fails"""
+    """quiet while it works (a dot a minute), the end of its log when it fails. (CRASH1: as build.sh) A program that crashed is started again, twice at most"""
     log = os.path.join(ROOT, "work", "logs", log_name + ".log")
     start = time.time()
-    with open(log, "w", newline="\n") as f:
-        p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=ROOT, env=env)
-        while p.poll() is None:
-            time.sleep(1)
-            if int(time.time() - start) % 60 == 0 and time.time() - start > 1:
-                note("... still working (%d min)" % ((time.time() - start) // 60))
+    for attempt in (1, 2, 3):
+        with open(log, "w", newline="\n") as f:
+            p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, cwd=ROOT, env=env)
+            while p.poll() is None:
                 time.sleep(1)
-    if p.returncode:
-        with open(log, encoding="utf-8", errors="replace") as f:
-            print("".join(f.readlines()[-40:]), file=sys.stderr)
-        die("that step failed; the whole log: " + log)
-    note("done in %d s" % (time.time() - start))
+                if int(time.time() - start) % 60 == 0 and time.time() - start > 1:
+                    note("... still working (%d min)" % ((time.time() - start) // 60))
+                    time.sleep(1)
+        if not p.returncode:
+            note("done in %d s" % (time.time() - start))
+            return
+        if not crashed(p.returncode):
+            break
+        if attempt < 3:
+            note("the program crashed (0x%08X): started again, try %d of 3" % (p.returncode & 0xffffffff, attempt + 1))
+    with open(log, encoding="utf-8", errors="replace") as f:
+        print("".join(f.readlines()[-40:]), file=sys.stderr)
+    die("that step %s; the whole log: %s" % ("crashed three times" if crashed(p.returncode) else "failed", log))
+
+
+def damaged_files(log):
+    """(2026-12-31, CRASH1) the files of the translated game in which the compiler found an error, where they are one or two: they were damaged when they were
+    written. A step that is done is not done again, so every later build would stop at them too: the translation is made again. (More files than that: a header)"""
+    found = sorted(set(re.findall(r"^(work/lift/[^:\n]+):\d+:\d+: (?:fatal )?error:", log, re.M)))
+    return found if len(found) <= 2 else []
 
 
 def rmtree(path):
@@ -380,8 +400,15 @@ def main():
         if p.returncode == 0:
             break
         if attempt == 2:
+            with open(log, encoding="utf-8", errors="replace") as f:
+                damaged = damaged_files(f.read())
+            if damaged:   # (CRASH1: as build.sh)
+                if os.path.exists(done_file):
+                    os.remove(done_file)
+                die("the translated game has an error in it, so it was damaged when it was written: %s\nRun the same command again: it translates the game again "
+                    "first, and keeps what else compiled." % ", ".join(damaged))
             die("the title was not built twice; the whole log: %s (if the compiler was killed for want of memory, use "
-                "--jobs 2 or --jobs 1)" % log)
+                "--jobs 2 or --jobs 1; if the same error comes back each time, delete the work folder and build again)" % log)
         note("the title's build failed (the end of its log is above): trying once more, with what compiled kept")
     title = os.path.join(ROOT, "dist", TITLE_ID)
     if not (os.path.isfile(os.path.join(title, "eboot.bin")) and os.path.isfile(os.path.join(title, "image.bin"))):

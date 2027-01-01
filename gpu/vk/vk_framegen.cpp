@@ -243,6 +243,9 @@ bool fg_room_over_reserve(uint64_t bytes) {
 }
 bool lsg4_on();
 bool fsr_room_again() { return fsr_let_go && lsg4_on() && fg_room_over_reserve(96ull << 20); }
+/// (FSR3_MEM1; 160: 2026-12-30, UP47) Whether FSR 3.1 may make its ~87 MB of images: 128 MB over the reserve and the band, or 160 over the reserve alone (73 left over it, which the
+/// background eviction makes good), or what it had before (above)
+bool fsr3_room() { return fv_room(128ull << 20) || fg_room_over_reserve(160ull << 20) || fsr_room_again(); }
 float fv_mv_scale = 1.0f;
 // (2026-12-01, SF1) fg_scatter.comp before fg_synth3.comp: the scene's motion carried to the made frame's time with the nearest
 // surface kept, and the frame before's depth as the new frame shows it (zt, vt, za: half the output's size, 6 MB at 1080p, made
@@ -1616,17 +1619,35 @@ bool hb_run(VkCommandBuffer cmd, int prev, int cur, uint32_t w, uint32_t h, bool
         bar(indirect_dst);
     };
     const int32_t apart = lsg4_on() ? 2 : 0;   // (HB9: a bubble that touches the HUD's icons is a piece of its own)
+    int32_t more = 0;                          // (LEAN4: 8 the nearer search, 16 whole pieces)
     const auto step_ind = [&](const Pipe& p, int mode, VkDeviceSize ind_off) {
-        const int32_t pc[4] = {(int32_t)w, (int32_t)h, mode, apart};
+        const int32_t pc[4] = {(int32_t)w, (int32_t)h, mode, apart | more};
         vkCmdPushConstants(cmd, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
         vkCmdDispatchIndirect(cmd, hud.hb_ind, ind_off);
         bar(false);
     };
-    step(0, 0, std::max(ew, 8192u), 64);   // (CLEAR; HB8: the table 8192 wide)
+    // (2026-12-31, LEAN4) What left it out between the game's 60 for a while was its price at 2560x1440: 0.4 ms with nothing moving, up to 1.8 over a
+    // town's bubbles. The pieces are joined in three passes instead of ten rounds (whole now: ten rounds left a long bubble in several, a small one
+    // of them at times by a move of its own), the clear covers what is used, and between two frames 16.7 ms apart a move is looked for half as
+    // far (at 30 fps as far as before). RX_VK_FG_LEAN4=0: as before
+    static const bool lean4 = framegen_lean() && (!getenv("RX_VK_FG_LEAN4") || atoi(getenv("RX_VK_FG_LEAN4")) != 0);
+    if (lean4) {
+        const int32_t pc[4] = {(int32_t)w, (int32_t)h, 0, 0};
+        vkCmdPushConstants(cmd, hud.track_pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+        descriptors_disturbed();
+        vkCmdDispatch(cmd, (ew + 7) / 8, 8, 1);   // (CLEAR: the sums)
+        vkCmdDispatch(cmd, 1024, 1, 1);           // (and the table, 8192 x 5: both write only nothing, in any order)
+        bar(false);
+    } else {
+        step(0, 0, std::max(ew, 8192u), 64);   // (CLEAR; HB8: the table 8192 wide)
+    }
     // (2026-12-25, LEAN1: a thread for each pixel, where one for each cell read its 64 one after the other: 2.4 ms at 2560x1440, most of it here)
     if (framegen_lean()) step(11, apart, w, h);
     else step(1, apart, gw, gh);
-    for (int i = 0; i < 10; i++) step(2, i & 1, gw, gh);   // (PROP: 10 rounds = 1024 hops, ends in lab_a)
+    if (lean4)
+        for (int mode : {14, 15, 16}) step(mode, 0, gw, gh);   // (GROUPS, EDGES, ROOTS, in lab_a)
+    else
+        for (int i = 0; i < 10; i++) step(2, i & 1, gw, gh);   // (PROP: 10 rounds, ends in lab_a)
     step(3, 0, gw, gh);
     step(4, 0, gw, gh);
     // (2026-12-03, HB7: fg_hud_track.comp edge_still: a piece whose bright part (letters, button plate) stands still is never moved; 107.log's
@@ -1634,7 +1655,8 @@ bool hb_run(VkCommandBuffer cmd, int prev, int cur, uint32_t w, uint32_t h, bool
     static const bool edge_rule = !getenv("RX_VK_FG_HUDTRACK_EDGE") || atoi(getenv("RX_VK_FG_HUDTRACK_EDGE")) != 0;
     step(9, (edge_rule ? 1 : 0) | apart, 64, 128);   // (ZERO: 8192 listed cells at most (HB8); HB7's counts with flip 1)
     const bool lean = hud.match_pipe.pipe != VK_NULL_HANDLE;   // (LEAN2)
-    step(10, lean ? 4 : 0, 8, 8, true);   // (COMPACT: 1 WG, writes indirect args for MATCH/BEST/FINE/PICK)
+    if (lean4) more = 16 | (lean && opts.fps_cap == 0 ? 8 : 0);   // (the nearer search: the game's frames at 60)
+    step(10, (lean ? 4 : 0) | more, 8, 8, true);   // (COMPACT: 1 WG, writes indirect args for MATCH/BEST/FINE/PICK)
     if (lean) {
         // (2026-12-25, LEAN2: fg_hud_track.comp's HUD_MATCH: the same sums and the same best move, each place around a cell read once. 2.0-2.4 ms at 2560x1440
         // over a town's speech bubbles before)
@@ -2090,6 +2112,8 @@ static bool present_ahead_wanted(bool env_on, bool pace, int shown, uint32_t spa
     return env_on && pace && shown >= 2 && spare >= (uint32_t)shown;
 }
 
+/// (2026-12-31, FG120F) PT1's pass-through, for framegen_frame: with no frames made between them (the menus) the game's go out at the screen's refreshes, whole
+std::atomic<bool> shown_as_they_come{false};
 void display_main() {
     SetThreadDescription(GetCurrentThread(), L"mkw_vk display");
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
@@ -2241,6 +2265,7 @@ void display_main() {
                      !framegen_fast() ? "" : framegen_120_test() == 1 ? ", as if: RX_VK_FG120_TEST=1, the made frames alone are shown"
                      : framegen_120_test() == 2 ? ", as if: RX_VK_FG120_TEST=2, the game's own alone are shown" : ": made frames between the game's 60 too");
             }
+            shown_as_they_come.store(through, std::memory_order_relaxed);
             if (through != was) logf("vk: frame interpolation: the game's frames %.1f ms apart: %s (PT1)", interval / 1e6,
                                      through ? "shown as they come, none made between" : "made frames again");
         }
@@ -2251,7 +2276,9 @@ void display_main() {
             fg.cv.notify_all();
             continue;
         }
-        const bool catch_up = through || (waiting >= 1 && behind > interval);
+        // (2026-12-30, UP47: between the game's 60 a set 17 ms late is a slow frame, not a backlog: 4 ms more before its made frame is left out)
+        const int64_t cu_grace = framegen_fast() ? 4000000LL : 0LL;
+        const bool catch_up = through || (waiting >= 1 && behind > interval + cu_grace);
         if (catch_up && waiting >= 2) {
             stat.skipped++;
             next_show = 0;
@@ -2451,6 +2478,8 @@ bool framegen_lean() {   // (LEAN1)
 /// (2026-12-24, FG120) On the console, the game at the 60 of a 60 Hz screen: no refresh is left for a made frame. Each was made all the same, 4-5 ms of the GPU's
 /// time a frame, and let go unseen (PT1). As off then. RX_VK_FG_IDLE=0: as before
 #ifdef __PROSPERO__
+extern "C" int hos_sdl_output_mhz(void);
+extern "C" void hos_ps5_fg120_push(int on);   // (host/ps5/present_ps5.c)
 static std::atomic<bool> fg_idle{true};   // (until the first frame has said: at 60 nothing of it is made at the start either)
 #else
 static std::atomic<bool> fg_idle{false};
@@ -2458,11 +2487,17 @@ static std::atomic<bool> fg_idle{false};
 void framegen_frame() {
 #ifdef __PROSPERO__
     static const bool on = !(getenv("RX_VK_FG_IDLE") && env_value_off(getenv("RX_VK_FG_IDLE")));
-    const bool idle = on && opts.fps_cap == 0 && !framegen_fast();
+    const bool fast = framegen_fast();
+    const bool idle = on && opts.fps_cap == 0 && !fast;
+    const bool push_60hz = !idle && fast && opts.framegen_120 && opts.framegen >= 2 && opts.fps_cap == 0 &&
+                           !framegen_120_test() && hos_sdl_output_mhz() <= 100000;
+    hos_ps5_fg120_push(push_60hz && !shown_as_they_come.load(std::memory_order_relaxed));
     if (idle == fg_idle.load(std::memory_order_relaxed)) return;
     fg_idle.store(idle, std::memory_order_relaxed);
     if (opts.framegen >= 2)
-        logf("vk: frame generation: %s (FG120)", idle ? "nothing to do at the game's 60 on this screen's 60: no frames made" : "frames made from here on");
+        logf("vk: frame generation: %s (FG120F)", idle ? "nothing to do at the game's 60 on this screen's 60: no frames made"
+                                                       : push_60hz ? "120 a second from the game's 60, on a screen of 60 refreshes"
+                                                                   : "frames made from here on");
 #endif
 }
 bool framegen_on() {
@@ -2838,7 +2873,7 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
     in.reset = f.reset || cut || hudless_changed;
     in.faded_near_actor = f.faded_near_actor;
     in.sequence = sequence;
-    in.allow_alloc = fv_room(128ull << 20) || fsr_room_again();   // (FSR3_MEM1: require 128 MB above PS5 reserve + evict band before allocating ~87 MB)
+    in.allow_alloc = fsr3_room();   // (FSR3_MEM1)
     // (2026-12-02, FSR3_PERF3) Zero-copy I/O: feed our already-live previous-frame view directly (eliminating fi_previous_source
     // 8.3 MB VRAM + 8.3 MB/frame copy + 2 barriers) and render directly into set.frame[0].view (eliminating made[0] 8.3 MB VRAM
     // + 8.3 MB/frame copy + 1 barrier). RX_VK_FSR3_ZERO_COPY=0 reverts.
@@ -2933,11 +2968,15 @@ int fsr3fi_frame(VkCommandBuffer cmd, OutSet& set, int prev, int cur, bool scene
         // (2026-12-02, HB3) With indirect-dispatch compaction (0 WGs idle, 20-40x fewer when bubbles move) + 10-round PROP,
         // speech-bubble & coin-pickup 60 fps tracking is cheap enough to run ON by default under FSR 3.1 FI!
         // RX_VK_FSR3_HUDTRACK=0 (or RX_VK_FG_HUDTRACK=0) disables it (0 dispatches/frame).
-        static const bool fsr3_hudtrack = [] {
-            if (const char* e = getenv("RX_VK_FSR3_HUDTRACK")) return atoi(e) != 0;
-            if (const char* e = getenv("RX_VK_FG_HUDTRACK")) return atoi(e) != 0;
-            return true;
+        static const int fsr3_hudtrack_env = [] {
+            if (const char* e = getenv("RX_VK_FSR3_HUDTRACK")) return atoi(e) != 0 ? 1 : 0;
+            if (const char* e = getenv("RX_VK_FG_HUDTRACK")) return atoi(e) != 0 ? 1 : 0;
+            return -1;
         }();
+        // (2026-12-31, LEAN4) At 60 -> 120 too, for both makers. Left out there a moving bubble was drawn where the newer frame has it on both, so
+        // at half the picture's rate. RX_VK_FG120_HUDTRACK=0: left out there
+        static const bool fg120_hudtrack = !getenv("RX_VK_FG120_HUDTRACK") || atoi(getenv("RX_VK_FG120_HUDTRACK")) != 0;
+        const bool fsr3_hudtrack = fsr3_hudtrack_env >= 0 ? (fsr3_hudtrack_env != 0) : (!framegen_fast() || fg120_hudtrack);
         bool hb_ran = false;
         {
             GprofSpan sp(cmd, "fg HUD tracking");
@@ -3448,7 +3487,7 @@ bool framegen_record(VkCommandBuffer cmd, VkImageView src, uint32_t sw, uint32_t
                     in.reset = fi.reset;
                     in.faded_near_actor = fi.faded_near_actor;
                     in.sequence = ++fv_seq;
-                    in.allow_alloc = fv_room(128ull << 20) || fsr_room_again();
+                    in.allow_alloc = fsr3_room();
                     in.prev_color = use_hudless ? hud.scenes[prev].view : fg.frames[prev].view;
                     in.out_view = fv.made.view;
                     ok_made = fsr3fi::generate(cmd, in);

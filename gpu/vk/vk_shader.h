@@ -12,6 +12,7 @@
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/shader_info.h"
 
+#include "draw_shape.h"
 #include "vk_internal.h"
 #include "vk_state.h"
 
@@ -42,6 +43,9 @@ struct Stage {
     // again (program_cache_complete_graphics). Here and not in Program, whose size is part of the translator's stamp
     int64_t record_at = 0;
     uint64_t record_size = 0;
+    // (UP47, upstream #4864) on the fragment stage of a two-stage graphics program, where its draws land and what depth
+    // reads hit only the fragment's own pixel (draw_shape.h), noted in vk_progcache.cpp; kept on Stage so sizeof(Program) stays 304
+    mutable std::shared_ptr<const draw_shape::Shape> shape;
 };
 
 /// A texture handle the stage reads from a storage buffer: its handle program (Shader::Info::handle_programs, Eden's

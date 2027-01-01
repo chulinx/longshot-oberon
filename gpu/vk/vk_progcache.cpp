@@ -606,10 +606,20 @@ void program_cache_flush() {
     std::lock_guard lk(disk_mu);
     if (disk_held) disk_flush_locked();
 }
+/// (UP47, upstream #4864) Where the draws of a two-stage graphics program land (Stage::shape, draw_shape.h)
+static void note_shape(const Program& p, const std::vector<uint32_t>& vertex, const std::vector<uint32_t>& fragment) {
+    if (p.stages.size() != 2 || p.stages[0].vk_stage != VK_SHADER_STAGE_VERTEX_BIT ||
+        p.stages[1].vk_stage != VK_SHADER_STAGE_FRAGMENT_BIT)
+        return;
+    draw_shape::Shape s = draw_shape::shape_of(vertex, fragment);
+    if (s.position) p.stages[1].shape = std::make_shared<const draw_shape::Shape>(std::move(s));
+}
 void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t>>& spirv) {
     // (each stage's phis, for fallback_compute_pipelines: the SPIR-V is not kept after this. Before the program is published)
-    if (spirv.size() == p.stages.size())
+    if (spirv.size() == p.stages.size()) {
         for (size_t k = 0; k < p.stages.size(); k++) p.stages[k].phis = fallback_size::spirv_phis(spirv[k].data(), spirv[k].size());
+        if (spirv.size() == 2) note_shape(p, spirv[0], spirv[1]);
+    }
     disk_init();
     if (!disk_on || spirv.size() != p.stages.size()) return;
     std::vector<uint8_t> o;
@@ -1243,6 +1253,7 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
         p->variant = answers_hash(*p);
         const uint64_t n = r.count(1);
         bool ok = !r.bad && n <= 8;   // (a program has at most a few stages)
+        std::vector<uint32_t> vertex_code;   // (UP47, #4864: kept until the fragment stage is read for note_shape)
         for (uint64_t k = 0; ok && k < n; k++) {
             p->stages.emplace_back();
             Stage& st = p->stages.back();
@@ -1265,6 +1276,8 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
             }
             st.module = lazy_modules_on() ? lazy_pack(st, spirv, key) : make_module(spirv, key, nullptr);
             st.phis = fallback_size::spirv_phis(spirv.data(), spirv.size());
+            if (n == 2 && k == 0 && st.vk_stage == VK_SHADER_STAGE_VERTEX_BIT) vertex_code = spirv;
+            else if (n == 2 && k == 1 && !vertex_code.empty()) note_shape(*p, vertex_code, spirv);
             ok = ok && st.module;
         }
         ok = ok && answers_fit(*p, p->answers);   // (longshot: an answer past the stages or their slots: not this record)

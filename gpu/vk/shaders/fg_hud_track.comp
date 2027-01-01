@@ -22,13 +22,15 @@
 //           already fits staying (under 0.03 a sample: the map, the hearts and buttons still) is left out: the most of it
 //  6 BEST   over the slots: the coarse best move (tab row 2)
 //  7 FINE   over (7x7 move, listed cell): err[NC + 2 + k][slot]
+// 14 GROUPS, 15 EDGES, 16 ROOTS over the cells (LEAN4): the least label of each piece, which PROP's ten rounds only reach where it is not far away: a
+//           group's 8 x 8 cells joined in its own memory, the groups joined across their edges, then each cell takes its root's label
 //  8 PICK   over the slots: the moving ones on tab row 3: [0] their count, then slot and move (dx + 1024 | dy + 1024 << 16)
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D cur;        // the new game frame as presented (the crop: the size of the made frames)
 layout(binding = 1) uniform sampler2D cur_scene;  // its HUD-less frame
 layout(binding = 2) uniform sampler2D prev;       // the game frame before, as presented
 layout(binding = 3) uniform sampler2D prev_scene; // its HUD-less frame
-layout(binding = 4, r32ui) uniform uimage2D lab_a;   // a cell's label (GW x GH)
+layout(binding = 4, r32ui) uniform coherent uimage2D lab_a;   // a cell's label (GW x GH)
 layout(binding = 5, r32ui) uniform uimage2D lab_b;   // the other one; after CELLS: the cell's slot + 1 (0: none)
 layout(binding = 6, r32ui) uniform uimage2D err;     // (NC + 2 + 49 + 2) x 64: misfit sums by move and slot; [NC]: samples;
                                                      // (HB7) [EDGE_N]: bright HUD samples, [EDGE_STILL]: those bright in one frame only
@@ -49,6 +51,14 @@ const int EDGE_N = NC + 2 + 49, EDGE_STILL = EDGE_N + 1;   // (HB7)
 const float TH = 2.0 / 255.0;
 const int APART = 2;   // (HB9, a bit of pc.flip)
 const int LEAN = 4;    // (LEAN2, another: COMPACT asks for modes 12 and 13's groups)
+// (LEAN4, another: the game at 60, made frames up to 120. What moves goes half as far between two frames 16.7 ms apart as between two 33.3 ms
+// apart, which the search's -198..198 x -48..48 is for: -99..99 x -28..28 here, 0.3 of the places looked at)
+const int NEAR = 8;
+const int WHOLE = 16;  // (LEAN4: the pieces are whole: what counts as an overlay goes by the picture's size)
+/// (FS1) From how many cells on a piece is an overlay over the scene (a fade, the letterbox), never moved: 5 % of a 1920x1080 picture's.
+/// (LEAN4: at 2560x1440 too, where 1600 cells were 2.8 %)
+uint overlay_cells() { return (pc.flip & WHOLE) != 0 ? max(1600u, uint(pc.size.x * pc.size.y) / 1296u) : 1600u; }
+const int NEAR_X0 = 17, NEAR_X1 = 49, NEAR_Y0 = 5, NEAR_Y1 = 19;   // (the columns and rows of the moves: -96..96, -28..28)
 ivec2 grid() { return (pc.size + 7) / 8; }
 ivec2 coarse(int i) { return ivec2(-198 + 6 * (i % NX), -48 + 4 * (i / NX)); }
 bool hud_cur(ivec2 p) {
@@ -202,7 +212,11 @@ void main() {
         const uint mc = min(imageLoad(tab, ivec2(CNT, 4)).r, uint(MAXL));
         if (gl_WorkGroupID.y >= mc) return;
         const uint e = imageLoad(tab, ivec2(int(gl_WorkGroupID.y), 4)).r;
-        const int cell = int(e & 0xffffu), slot = int(e >> 16), first = int(gl_WorkGroupID.x) * ROWS;
+        const bool near_by = (pc.flip & NEAR) != 0;   // (LEAN4: three groups a cell, the rows 5 to 19)
+        const int cell = int(e & 0xffffu), slot = int(e >> 16), first = int(gl_WorkGroupID.x) * ROWS + (near_by ? NEAR_Y0 : 0);
+        const int col0 = near_by ? NEAR_X0 : 0, cols = near_by ? NEAR_X1 - NEAR_X0 + 1 : NX;
+        // (of a row's 204 places those the columns' moves look at: (sx + 199 - 3 ix) and one to each side)
+        const int left = near_by ? 199 - 3 * NEAR_X1 - 1 : 0, wide = near_by ? 3 * (NEAR_X1 - NEAR_X0) + 6 : LW;
         const ivec2 g = grid(), corner = ivec2(cell % g.x, cell / g.x) * 8;
         if (li < 16) {
             const ivec2 p = corner + ivec2(li & 3, li >> 2) * 2 + 1;
@@ -210,30 +224,31 @@ void main() {
         }
         // (a sample (sx, sy) at the move of column ix, row iy lies at (sx + 199 - 3 ix, sy + 49 - 2 iy) of the 204 x 54 places, which begin at (-199, -49) of the cell)
         const int top = 48 - 2 * (first + ROWS - 1);   // (of them the first row this group reads)
-        const ivec2 from = corner + ivec2(-199, 2 * top - 49);
-        for (int k = li; k < LW * LH; k += 192) {   // (three at a time: what is asked for together comes together)
+        const ivec2 from = corner + ivec2(-199, 2 * top - 49) + ivec2(2 * left, 0);
+        const int places = wide * LH;
+        for (int k = li; k < places; k += 192) {   // (three at a time: what is asked for together comes together)
             const int k1 = k + 64, k2 = k + 128;
-            const uint a = around_at(from + 2 * ivec2(k % LW, k / LW));
-            const uint b = k1 < LW * LH ? around_at(from + 2 * ivec2(k1 % LW, k1 / LW)) : 0u;
-            const uint c = k2 < LW * LH ? around_at(from + 2 * ivec2(k2 % LW, k2 / LW)) : 0u;
+            const uint a = around_at(from + 2 * ivec2(k % wide, k / wide));
+            const uint b = k1 < places ? around_at(from + 2 * ivec2(k1 % wide, k1 / wide)) : 0u;
+            const uint c = k2 < places ? around_at(from + 2 * ivec2(k2 % wide, k2 / wide)) : 0u;
             around[k] = a;
-            if (k1 < LW * LH) around[k1] = b;
-            if (k2 < LW * LH) around[k2] = c;
+            if (k1 < places) around[k1] = b;
+            if (k2 < places) around[k2] = c;
         }
         barrier();
         const uint off_screen = (pc.flip & APART) != 0 ? 918u : 7650u;
-        for (int i = li; i < NX * ROWS; i += 64) {
-            const int ix = i % NX, iy = first + i / NX;
+        for (int i = li; i < cols * ROWS; i += 64) {
+            const int ix = col0 + i % cols, iy = first + i / cols;
             uint sum = 0u;
             for (int s = 0; s < 16; s++) {
                 const uint w = of_cell[s];
                 if (w == 0u) continue;
                 const vec3 own = vec3(float(w & 255u), float(w >> 8 & 255u), float(w >> 16 & 255u));
-                const int at = ((s >> 2) + 49 - 2 * iy - top) * LW + (s & 3) + 199 - 3 * ix;
+                const int at = ((s >> 2) + 49 - 2 * iy - top) * wide + (s & 3) + 199 - 3 * ix - left;
                 // (misfit_coarse's order: the place itself, then left, right, up, down of it, until one is close)
                 uint m = tap(own, around[at], off_screen);
                 const uint l = tap(own, around[at - 1], off_screen), r = tap(own, around[at + 1], off_screen);
-                const uint u = tap(own, around[at - LW], off_screen), d = tap(own, around[at + LW], off_screen);
+                const uint u = tap(own, around[at - wide], off_screen), d = tap(own, around[at + wide], off_screen);
                 m = m > 612u ? min(m, l) : m;
                 m = m > 612u ? min(m, r) : m;
                 m = m > 612u ? min(m, u) : m;
@@ -253,6 +268,7 @@ void main() {
         uint best = 0xffffffffu;
         int bi = 0;
         for (int i = li; i < NC; i += 64) {
+            if ((pc.flip & NEAR) != 0 && (i % NX < NEAR_X0 || i % NX > NEAR_X1 || i / NX < NEAR_Y0 || i / NX > NEAR_Y1)) continue;   // (LEAN4: not looked at)
             const ivec2 d = coarse(i);
             const uint v = imageLoad(err, ivec2(i, s)).r + uint(float(abs(d.x) + abs(d.y)) * 0.02 * sn);   // (HB4's)
             if (v < best) best = v, bi = i;
@@ -269,6 +285,52 @@ void main() {
 }
 #else
 uint lab_src(ivec2 c) { return pc.flip == 0 ? imageLoad(lab_a, c).r : imageLoad(lab_b, c).r; }
+// (2026-12-31, LEAN4) A piece's cells as a tree in lab_a: a cell's word is a cell of its piece with a label no higher than its own, a root's its own.
+// Joined by atomics, so the order the threads come in does not matter; the least label of a piece ends as its root. Ten rounds of PROP left a
+// long piece in several, each with a move of its own. The groups first, in their own memory: with a thread for each cell at once a piece
+// that fills the picture would make chains hundreds of cells long. The loops end by themselves (each turn's higher label is a lower one than
+// the last one's); WALK is for a broken picture alone
+const int WALK = 4096;
+shared uint near_cell[64];   // (GROUPS: the group's cells: 0 no HUD, else a cell of the same piece in it, from 1)
+uint near_root(uint l) {
+    for (int i = 0; i < 64; i++) {
+        const uint up = near_cell[l - 1u];
+        if (up == l) return l;
+        l = up;
+    }
+    return l;
+}
+void near_join(uint a, uint b) {
+    for (int i = 0; i < 64; i++) {
+        a = near_root(a), b = near_root(b);
+        if (a == b) return;
+        const uint low = min(a, b), high = max(a, b), was = atomicMin(near_cell[high - 1u], low);
+        if (was == high) return;
+        a = low, b = was;
+    }
+}
+uint root_of(uint l) {
+    const int gx = grid().x;
+    for (int i = 0; i < WALK; i++) {
+        const int c = int(l) - 1;
+        const uint up = imageLoad(lab_a, ivec2(c % gx, c / gx)).r;
+        if (up == l || up == 0u) return l;
+        l = up;
+    }
+    return l;
+}
+void join(uint a, uint b) {
+    const int gx = grid().x;
+    for (int i = 0; i < WALK; i++) {
+        a = root_of(a), b = root_of(b);
+        if (a == b) return;
+        const uint low = min(a, b), high = max(a, b);
+        const int c = int(high) - 1;
+        const uint was = imageAtomicMin(lab_a, ivec2(c % gx, c / gx), low);
+        if (was == high) return;   // (a root until now: hung under the lower one)
+        a = low, b = was;          // (another thread was first: its tree is joined too)
+    }
+}
 void main() {
     const ivec2 id = ivec2(gl_GlobalInvocationID.xy), g = grid();
     if (pc.mode == 0) {
@@ -295,6 +357,43 @@ void main() {
             const bool icon = (pc.flip & APART) != 0 && cell_same >= 6u && 2u * cell_other <= cell_same;
             imageStore(lab_a, c, uvec4(cell_hud >= 6u && !icon ? uint(c.y * g.x + c.x + 1) : 0u));
             imageStore(lab_b, c, uvec4(0u));
+        }
+        return;
+    }
+    if (pc.mode == 14) {   // (LEAN4: GROUPS)
+        const ivec2 at = ivec2(gl_LocalInvocationID.xy);
+        const uint li = gl_LocalInvocationIndex;
+        const uint own = all(lessThan(id, g)) ? imageLoad(lab_a, id).r : 0u;
+        near_cell[li] = own != 0u ? li + 1u : 0u;
+        barrier();
+        if (own != 0u)
+            for (int k = 0; k < 4; k++) {   // (of the eight around the four before it: the others look back at this one)
+                const ivec2 n = at + ivec2(k == 0 ? -1 : k - 2, k == 0 ? 0 : -1);
+                if (n.x < 0 || n.y < 0 || n.x > 7) continue;
+                const uint o = uint(n.y * 8 + n.x);
+                if (near_cell[o] != 0u) near_join(li + 1u, o + 1u);
+            }
+        barrier();
+        if (own != 0u) {
+            const int r = int(near_root(li + 1u)) - 1;
+            const ivec2 c = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(r & 7, r >> 3);
+            imageStore(lab_a, id, uvec4(uint(c.y * g.x + c.x + 1)));
+        }
+        return;
+    }
+    if (pc.mode == 15 || pc.mode == 16) {   // (LEAN4: EDGES, ROOTS)
+        if (any(greaterThanEqual(id, g))) return;
+        const bool edge = (id.x & 7) == 0 || (id.x & 7) == 7 || (id.y & 7) == 0;
+        if ((pc.mode == 15 && !edge) || imageLoad(lab_a, id).r == 0u) return;
+        const uint me = uint(id.y * g.x + id.x + 1);
+        if (pc.mode == 16) {
+            imageStore(lab_a, id, uvec4(root_of(me)));
+            return;
+        }
+        for (int k = 0; k < 4; k++) {
+            const ivec2 n = id + ivec2(k == 0 ? -1 : k - 2, k == 0 ? 0 : -1);
+            if (any(lessThan(n, ivec2(0))) || n.x >= g.x || (n >> 3) == (id >> 3) || imageLoad(lab_a, n).r == 0u) continue;
+            join(me, uint(n.y * g.x + n.x + 1));
         }
         return;
     }
@@ -385,7 +484,7 @@ void main() {
             const int s = int(e >> 16);
             const uint scells = imageLoad(tab, ivec2(64 + s, 0)).r;
             const uint sn = imageLoad(err, ivec2(NC, s)).r;
-            if (scells >= 1600u || sn < 16u || sn >= 25600u) continue;
+            if (scells >= overlay_cells() || sn < 16u || sn >= 16u * overlay_cells()) continue;
             const float z = float(imageLoad(err, ivec2(NC + 1, s)).r) / 64.0 / float(sn);
             const float e0_min = sn < 8000u ? 0.015 : 0.03;   // (HB4: track slow 2-5 px bubble/pickup drifts at 60 fps)
             if (z < e0_min) continue;
@@ -402,7 +501,7 @@ void main() {
             ind.cmd[3]  = mc > 0u ? 8u : 0u;                 ind.cmd[4]  = mc > 0u ? 1u : 0u; ind.cmd[5]  = mc > 0u ? 1u : 0u;   // BEST
             ind.cmd[6]  = mc > 0u ? uint((49 + 7) / 8) : 0u; ind.cmd[7]  = gy; ind.cmd[8]  = mc > 0u ? 1u : 0u;   // FINE
             ind.cmd[9]  = mc > 0u ? 8u : 0u;                 ind.cmd[10] = mc > 0u ? 1u : 0u; ind.cmd[11] = mc > 0u ? 1u : 0u;   // PICK
-            if ((pc.flip & LEAN) != 0 && mc > 0u) ind.cmd[0] = 5u, ind.cmd[1] = mc, ind.cmd[3] = 64u;   // (LEAN2: a cell's moves in 5 groups; a group a slot)
+            if ((pc.flip & LEAN) != 0 && mc > 0u) ind.cmd[0] = (pc.flip & NEAR) != 0 ? 3u : 5u, ind.cmd[1] = mc, ind.cmd[3] = 64u;   // (LEAN2: a cell's moves in 5 groups (LEAN4: 3); a group a slot)
         }
         return;
     }
@@ -463,8 +562,10 @@ void main() {
         const uint scells = imageLoad(tab, ivec2(64 + s, 0)).r;
         const float e0_min = n < 8000.0 ? 0.015 : 0.03;
         const int dist = abs(d.x) + abs(d.y);
-        const bool ok = dist > 24 ? (eb < 0.12 && eb < 0.45 * e0) : (eb < 0.15 && eb < 0.70 * e0);
-        if (scells < 1600u && n >= 16.0 && n < 25600.0 && e0 >= e0_min && ok && dist >= 2 && !stands_still(s)) {   // (HB7)   // (HB5: uncapped cell guard)
+        bool ok = dist > 24 ? (eb < 0.12 && eb < 0.45 * e0) : (eb < 0.15 && eb < 0.70 * e0);
+        // (LEAN4: a real move fits to 0.01 or so. One from beyond the nearer search's reach finds letters like its own at 0.10 near the reach's end)
+        if ((pc.flip & NEAR) != 0 && dist > 64) ok = eb < 0.06 && eb < 0.25 * e0;
+        if (scells < overlay_cells() && n >= 16.0 && n < 16.0 * float(overlay_cells()) && e0 >= e0_min && ok && dist >= 2 && !stands_still(s)) {   // (HB7)   // (HB5: uncapped cell guard)
             const uint m = imageAtomicAdd(tab, ivec2(0, 3), 1u);
             if (m < 16u) {
                 imageStore(tab, ivec2(1 + 2 * int(m), 3), uvec4(uint(s)));

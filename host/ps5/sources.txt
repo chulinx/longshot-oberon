@@ -3,9 +3,15 @@ fast_mem.c
 hdr_ps5.c
 heap_prof.c
 hos_sdl_ps5.c
+mic_fir.c
 nup_romfs.c
 pad_feel.c
 platform.c
+present_ps5.c
+pulse_fx.c
+pulse_of_time.c
+qssr.c
 rc4_stubs.c
+renhdrum_ps5.c
 tls_check.c
 win32_ps5.c

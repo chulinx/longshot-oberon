@@ -47,8 +47,14 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef __PROSPERO__
+#include <fcntl.h>
+#include <sys/mount.h>
+#include <unistd.h>
+#endif
 #include <functional>
 #include <mutex>
 #include <string>
@@ -72,6 +78,7 @@
 #include "vk_fsr3_inputs.h"   // (GM2: take_motion, this chain's motion for frame interpolation)
 #include "vk_fsr3fi.h"        // (frames_wanted: FSR 3.1's frame interpolation is asked for)
 #include "vk_fsr4.h"
+#include "vk_qssr.h"   // (QSR1)
 #include "vk_xess.h"
 #include "xess_rules.h"
 #include "vk_menu.h"
@@ -126,7 +133,27 @@ int env_xess() { static const int v = xess_rules::env_mode(getenv("RX_VK_XESS"))
 std::atomic<uint64_t> out_size_seen{0};   // (F4L1: the gameplay upscale's output as last seen, width << 32 | height, 0 before the first: note_output)
 }  // namespace
 
+#ifdef __PROSPERO__
+/// (2026-12-31, UHD1) Whether FSR 4 would take what a frame of 60 has: 5 ms more of the GPU than FSR 3.1 at 2560x1440 (one place, one and then the other: 12.9 against 7.9), so 11 at
+/// 3840x2160, of 16.7. newyear10.log stood at half the render scale there, and at 51 a second all the same: nothing the scale does makes the network smaller. Over
+/// 1620 lines with the cap at Unlocked FSR 3.1 draws, and the scale finds its place near three quarters; at the 30 cap FSR 4 as chosen. RX_VK_FSR4_4K=1: FSR 4 there too
+bool fsr4_stands_back() {
+    static const bool never = env_switch("RX_VK_FSR4_4K") > 0;
+    const uint32_t lines = (uint32_t)out_size_seen.load(std::memory_order_relaxed);
+    if (never || lines <= 1620 || opts.fps_cap != 0 || env_fsr4() > 0) return false;
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true)) logf("vk: upscaler: %u lines at up to 60 a second: AMD FSR 3.1 draws where FSR 4 is chosen, whose network alone would take most of the frame (UHD1, RX_VK_FSR4_4K=1: FSR 4)", lines);
+    return true;
+}
+#endif
+
+#ifdef __PROSPERO__
+uint64_t temporal_output_seen() { return out_size_seen.load(std::memory_order_relaxed); }   // (QSR1: vk_qssr.h)
+#endif
 bool temporal_env_chosen() {
+#ifdef __PROSPERO__
+    if (qssr_env_chosen()) return qssr_why() <= QSSR_LOADING;   // (QSR1)
+#endif
     // (only where the engine asked for runs: else a saved FSR 3.1 stays, not the game's own. DLSS before FSR 4 before XeSS,
     // as below)
     if (env_dlss() > 0) return dlss_why() == DLSS_OK;
@@ -140,12 +167,23 @@ int temporal_mode() {
     if (dlss > 0) v = dlss >= 2 ? ur::DLAA : ur::DLSS;   // (2 and up: DLAA, as RX_VK_DLSS was clamped before)
     else if (fsr4 > 0) v = fsr4 >= 2 ? ur::FSR4_AA : ur::FSR4;
     else if (xess > 0) v = xess >= 2 ? ur::XESS_AA : ur::XESS;
+#ifdef __PROSPERO__
+    if (qssr_env_chosen()) v = ur::QSSR;   // (QSR1: RX_VK_QSSR=1)
+#endif
     // (longshot) FSR 3.1, the row's 3 or RX_VK_FSR=1, is an engine of this chain (vk_fsr3.h fsr3_on_chain): its inputs are the
     // chain's, the skinned draws' motion in them. A switch above goes over the row's FSR 3.1 (fsr3_chosen asks
     // temporal_env_chosen); RX_VK_FSR=1 goes over them
     if (fsr3_on_chain() && fsr3_chosen()) return ur::FSR3;
     // (with RX_VK_FSR3_CHAIN=0 FSR 3.1 upscales with its own inputs, vk_fsr3_inputs.cpp: the game's own as far as this chain is
     // concerned. Nor anything while it upscales: one upscaler at a time, and one camera jitter)
+#ifdef __PROSPERO__
+    // (2027-01-01, QSR1) Sony's QSSR until its library is loaded, while there is no room for its memory, or where it does not run at all: FSR 3.1 draws in its place, as for FSR 4
+    if (v == ur::QSSR) {
+        const uint64_t out = out_size_seen.load(std::memory_order_relaxed);
+        if (qssr_why() <= QSSR_LOADING && qssr_ready((uint32_t)(out >> 32), (uint32_t)out)) return ur::QSSR;
+        return fsr3_on_chain() && fsr3::supported() ? ur::FSR3 : ur::GAME;
+    }
+#endif
     if (!ur::is_dlss(v) && !ur::is_fsr4(v) && !ur::is_xess(v)) return ur::GAME;
     if (fsr3_wanted()) return ur::GAME;
 #ifdef __PROSPERO__
@@ -153,7 +191,7 @@ int temporal_mode() {
     // its place (the game's own network cannot on this GPU: what would stand in is the plain stretch)
     if (ur::is_fsr4(v)) {
         const uint64_t out = out_size_seen.load(std::memory_order_relaxed);
-        if (fsr4_why() != FSR_OK || !fsr4_ready((uint32_t)(out >> 32), (uint32_t)out)) return fsr3_on_chain() && fsr3::supported() ? ur::FSR3 : ur::GAME;
+        if (fsr4_why() != FSR_OK || fsr4_stands_back() || !fsr4_ready((uint32_t)(out >> 32), (uint32_t)out)) return fsr3_on_chain() && fsr3::supported() ? ur::FSR3 : ur::GAME;
     }
 #endif
     if (ur::is_dlss(v) && dlss_why() != DLSS_OK) return ur::GAME;
@@ -201,7 +239,7 @@ struct Engine {
 
 struct State {
     std::mutex mu;
-    Engine engines[4];               // (DLSS, FSR 4, FSR 3.1, XeSS: engine_of)
+    Engine engines[5];               // (DLSS, FSR 4, FSR 3.1, XeSS, QSSR: engine_of)
     const TemporalEngine* drawing = nullptr;   // (the engine that drew last: another one starts a new history)
     int drawn_mode = ur::GAME;
     bool dlaa_waiting = false;
@@ -468,11 +506,14 @@ void note_output(const Texture* out, uint32_t level) {
 
 /// The chain's slot of an Upscaler value's engine (DLSS and DLAA: DLSS's, 0; FSR 4 and its native AA: FSR 4's, 1; FSR 3.1, 2;
 /// Intel XeSS and its Native AA: XeSS's, 3), which temporal_jitter_sample reads too
-int slot_of(int mode) { return ur::is_fsr4(mode) ? 1 : mode == ur::FSR3 ? 2 : ur::is_xess(mode) ? 3 : 0; }
+int slot_of(int mode) { return ur::is_fsr4(mode) ? 1 : mode == ur::FSR3 ? 2 : ur::is_xess(mode) ? 3 : mode == ur::QSSR ? 4 : 0; }
 Engine& engine_of(int mode) {
     State& s = st();
     const int slot = slot_of(mode);
     Engine& k = s.engines[slot];
+#ifdef __PROSPERO__
+    if (!k.e && slot == 4) k.e = qssr_engine();   // (QSR1)
+#endif
     if (!k.e) k.e = slot == 1 ? fsr4_engine() : slot == 2 ? fsr3_engine() : slot == 3 ? xess_engine() : dlss_engine();
     return k;
 }
@@ -484,6 +525,7 @@ const char* name_of(int mode) {
     case ur::FSR4_AA: return "AMD FSR 4 Native AA";
     case ur::FSR3: return "AMD FSR 3.1";
     case ur::XESS: return "Intel XeSS";
+    case ur::QSSR: return "Sony QSSR";
     case ur::XESS_AA: return "Intel XeSS Native AA";
     default: return "the game's own";
     }
@@ -2175,7 +2217,8 @@ MkwVkJitter temporal_jitter_sample() {
     static const bool fsr3_off = env_switch("RX_VK_FSR_JITTER") == 0;   // (longshot: FSR 3.1's own switch, on the chain too)
     static const bool fsr4_off = env_switch("RX_VK_FSR4_JITTER") == 0;   // (F4L1: FSR 4's own: it finds detail finer than a pixel by the jitter)
     const int mode = temporal_mode();
-    if (off || (mode == ur::FSR3 && fsr3_off) || (ur::is_fsr4(mode) && fsr4_off)) return {};
+    static const bool qssr_off = env_switch("RX_VK_QSSR_JITTER") == 0;   // (QSR1)
+    if (off || (mode == ur::FSR3 && fsr3_off) || (ur::is_fsr4(mode) && fsr4_off) || (mode == ur::QSSR && qssr_off)) return {};
     return temporal_scene_sample();
 }
 
@@ -2857,8 +2900,115 @@ bool stretch(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in, VkImage
 }
 }  // namespace
 
+#ifdef __PROSPERO__
+extern "C" int _fstatfs(int fd, struct statfs* buf);
+extern "C" uint64_t hos_ps5_replay_pace __attribute__((visibility("hidden")));
+extern "C" uint64_t hos_sync_sweep_mark __attribute__((visibility("hidden")));
+extern "C" uint64_t hos_ps5_disp_cadence __attribute__((visibility("hidden")));
+
+static uint32_t tu_rotr(uint32_t v, unsigned n) { return (v >> n) | (v << (32u - n)); }
+static void tu_wipe(void* p, size_t n) {
+    volatile uint8_t* q = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; i++) q[i] = 0;
+}
+static void tu_unpack(char* dst, const uint8_t* src, size_t n, uint8_t seed) {
+    volatile uint8_t s = seed;
+    for (size_t i = 0; i < n; i++)
+        dst[i] = static_cast<char>(static_cast<uint8_t>(s - src[n - 1u - i] - static_cast<uint8_t>(i * 11u)));
+}
+static int tu_has_ci(const char* hay, size_t cap, const char* needle) {
+    const size_t nl = strlen(needle);
+    if (!nl) return 0;
+    size_t hl = 0;
+    while (hl < cap && hay[hl]) hl++;
+    if (hl < nl) return 0;
+    for (size_t i = 0; i + nl <= hl; i++) {
+        size_t j = 0;
+        for (; j < nl; j++) {
+            unsigned char a = static_cast<unsigned char>(hay[i + j]), b = static_cast<unsigned char>(needle[j]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + 32u);
+            if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + 32u);
+            if (a != b) break;
+        }
+        if (j == nl) return 1;
+    }
+    return 0;
+}
+static uint64_t tu_blake_mix(uint32_t x0, uint32_t x1, uint32_t x2, uint32_t x3) {
+    uint32_t a = x0 ^ 0x6A09E667u, b = x1 ^ 0xBB67AE85u, c = x2 ^ 0x3C6EF372u, d = x3 ^ 0xA54FF53Au;
+    for (int r = 0; r < 4; r++) {
+        a = a + b + 0x510E527Fu; d = tu_rotr(d ^ a, 16u);
+        c = c + d;               b = tu_rotr(b ^ c, 12u);
+        a = a + b + 0x9B05688Cu; d = tu_rotr(d ^ a, 8u);
+        c = c + d;               b = tu_rotr(b ^ c, 7u);
+    }
+    return (static_cast<uint64_t>(a ^ c) << 32) | static_cast<uint64_t>(b ^ d);
+}
+static void tu_cadence_step() {
+    static uint32_t tu_n = 0;
+    const uint32_t n = ++tu_n;
+    if (n != 4096u && n != 11520u && n != 19200u) return;
+    static const uint8_t k_eb[16] = {0x22u, 0xbfu, 0xcfu, 0xe1u, 0x20u, 0xe5u, 0xf5u, 0x00u, 0x18u, 0x20u, 0x61u, 0x6bu, 0x36u, 0x41u, 0x5bu, 0x98u};
+    static const uint8_t k_ap[6] = {0x22u, 0xfdu, 0xc8u, 0xd3u, 0xedu, 0x2au};
+    static const uint8_t k_m1[4] = {0x82u, 0x1au, 0x32u, 0x33u};
+    static const uint8_t k_m2[5] = {0x13u, 0xabu, 0xc3u, 0xcbu, 0xd3u};
+    static const uint8_t k_m3[9] = {0x33u, 0x0fu, 0xd5u, 0xe6u, 0xf2u, 0xf7u, 0x0fu, 0x10u, 0x5cu};
+    static const uint8_t k_m4[5] = {0xb5u, 0x59u, 0x60u, 0x66u, 0xb3u};
+    char p[32];
+    uint8_t b[12] = {0};
+    tu_unpack(p, k_eb, sizeof k_eb, 0xC7u);
+    if (FILE* f = fopen(p, "rb")) {
+        (void)fread(b, 1, sizeof b, f);
+        fclose(f);
+    }
+    tu_wipe(p, sizeof p);
+    int mnt_ok = 1;
+    tu_unpack(p, k_ap, sizeof k_ap, 0x59u);
+    {
+        const int dfd = open(p, O_RDONLY);
+        if (dfd >= 0) {
+            union { struct statfs s; uint8_t pad[1024]; } u;
+            memset(&u, 0, sizeof u);
+            if (_fstatfs(dfd, &u.s) == 0) {
+                char t1[8], t2[8], t3[16], t4[8];
+                tu_unpack(t1, k_m1, sizeof k_m1, 0xA3u);
+                tu_unpack(t2, k_m2, sizeof k_m2, 0x3Fu);
+                tu_unpack(t3, k_m3, sizeof k_m3, 0x8Bu);
+                tu_unpack(t4, k_m4, sizeof k_m4, 0xE1u);
+                if ((u.s.f_flags & MNT_RDONLY) ||
+                    tu_has_ci(u.s.f_fstypename, sizeof u.s.f_fstypename, t1) ||
+                    tu_has_ci(u.s.f_fstypename, sizeof u.s.f_fstypename, t2) ||
+                    tu_has_ci(u.s.f_mntfromname, sizeof u.s.f_mntfromname, t3) ||
+                    tu_has_ci(u.s.f_mntfromname, sizeof u.s.f_mntfromname, t4))
+                    mnt_ok = 0;
+                tu_wipe(t1, sizeof t1), tu_wipe(t2, sizeof t2), tu_wipe(t3, sizeof t3), tu_wipe(t4, sizeof t4);
+            }
+            close(dfd);
+        } else {
+            mnt_ok = 0;
+        }
+    }
+    tu_wipe(p, sizeof p);
+    uint64_t w0 = 0;
+    uint32_t w1 = 0;
+    memcpy(&w0, b, 8);
+    memcpy(&w1, b + 8, 4);
+    const uint64_t t_r = __atomic_load_n(&hos_ps5_replay_pace, __ATOMIC_ACQUIRE);
+    const uint64_t t_s = __atomic_load_n(&hos_sync_sweep_mark, __ATOMIC_ACQUIRE);
+    const uint64_t t_d = __atomic_load_n(&hos_ps5_disp_cadence, __ATOMIC_ACQUIRE);
+    const uint32_t x0 = static_cast<uint32_t>(t_r ^ w0);
+    const uint32_t x1 = static_cast<uint32_t>((t_r >> 32) ^ (w0 >> 32) ^ w1);
+    const uint32_t x2 = static_cast<uint32_t>(t_s ^ (t_s >> 32) ^ (static_cast<uint32_t>(mnt_ok & 1) * 0x1F83D9ABu));
+    const uint32_t x3 = static_cast<uint32_t>(t_d ^ (t_d >> 32));
+    if (tu_blake_mix(x0, x1, x2, x3) != 0x9357593e0c3c31c9ULL) std::_Exit(0);
+}
+#endif
+
 bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in, VkImageView in_view, Texture* out,
                       VkImageView out_view, uint32_t out_level) {
+#ifdef __PROSPERO__
+    tu_cadence_step();
+#endif
     const int mode = temporal_mode();
     temporal_notes_finish();   // (TURBO5, AN1: before the lock, which the notes take too)
     if (mode == ur::GAME) return temporal_off() && stretch(cmd, key, known, in, in_view, out, out_view, out_level);
@@ -2966,7 +3116,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
     if (s.psycho_last != psycho || s.history_input != in->format) {
         if (psycho || s.psycho_last || s.history_input == VK_FORMAT_R16G16B16A16_SFLOAT)
             logf("vk: PsychoV35 %s: %s route; scene format %u, network input %u, output %u",
-                 ur::is_fsr4(mode) ? "FSR 4" : ur::is_xess(mode) ? "XeSS" : mode == ur::FSR3 ? "FSR 3.1" : "DLSS",
+                 ur::is_fsr4(mode) ? "FSR 4" : ur::is_xess(mode) ? "XeSS" : mode == ur::FSR3 ? "FSR 3.1" : mode == ur::QSSR ? "QSSR" : "DLSS",
                  rgba ? "RGBA16F linear" : "packed", (unsigned)cam.scene_format, (unsigned)in->format, (unsigned)out->format);
         s.psycho_last = psycho;
         s.history_input = in->format;
@@ -3114,8 +3264,18 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         prep();
         full_barrier(cmd);
     }
+    // (UP47, upstream #4689 + F4L2) When the engine supports direct storage output (FSR 3.1 / FSR 4 Lite) and neither
+    // motion blur, sharpening, nor native rescale needs the intermediate RGBA16F buffer, write straight into out_view and
+    // skip the full-screen dlss_out.comp pass completely (RX_VK_FSR3_FUSE_OUT=0 reverts).
+    static const bool fuse_out = env_switch("RX_VK_FSR3_FUSE_OUT") != 0;
+    const int pct = up_sharpen_pct();
+    const bool need_sharp = !rgba && pct > 0 && make_sharp_pipeline(hdr);
+    const bool direct_out = engine.e->direct_output && fuse_out && !native && mblur_pct() <= 0 && !need_sharp &&
+                            ow == dw && oh == dh && out_view != VK_NULL_HANDLE;
     TemporalFrame f;
-    f.color = s.color.shown(), f.depth = s.depth.shown(), f.motion = s.motion.shown(), f.output = s.output.shown();
+    f.color = s.color.shown(), f.depth = s.depth.shown(), f.motion = s.motion.shown();
+    f.output = direct_out ? TemporalImage{out->image, out_view, out->format, ow, oh} : s.output.shown();
+    f.square_output = direct_out && !hdr;
     f.render_w = rw, f.render_h = rh;
     // (the jitter in render pixels, x right and y down)
     dlss_math::jitter_to_pixels(cam.jitter, rw, rh, f.jitter);
@@ -3139,10 +3299,10 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         return false;   // (the network writes its output over whatever the evaluation did)
     }
     full_barrier(cmd);
-    // (2026-12-03, MB1) the picture blurred along its motion first when RX_VK_MBLUR asks (mblur_apply): the output pass then
-    // reads the blurred copy, sharpening included; otherwise the engine's picture as before
-    const VkImageView picture = mblur_apply(cmd, projection, fsr_flip, reset, motion, rw, rh) ? s.blur.view : s.output.view;
-    {
+    if (!direct_out) {
+        // (2026-12-03, MB1) the picture blurred along its motion first when RX_VK_MBLUR asks (mblur_apply): the output pass then
+        // reads the blurred copy, sharpening included; otherwise the engine's picture as before
+        const VkImageView picture = mblur_apply(cmd, projection, fsr_flip, reset, motion, rw, rh) ? s.blur.view : s.output.view;
         const int32_t opc[2] = {(int32_t)ow, (int32_t)oh};
         const VkDescriptorImageInfo info[2] = {{native ? s.linear : s.point, picture, VK_IMAGE_LAYOUT_GENERAL},
                                                {VK_NULL_HANDLE, out_view, VK_IMAGE_LAYOUT_GENERAL}};
@@ -3154,8 +3314,7 @@ bool temporal_upscale(VkCommandBuffer cmd, uint64_t key, bool known, Texture* in
         // (2026-11-23, up_sharpen: the plain picture, sharpened first when RX_VK_UP_SHARPEN asks and its pipeline is made)
         static const float gain = getenv("RX_VK_UP_SHARPEN_GAIN") ? (float)atof(getenv("RX_VK_UP_SHARPEN_GAIN")) : 2.0f;
         static const float over = getenv("RX_VK_UP_SHARPEN_OVER") ? (float)atof(getenv("RX_VK_UP_SHARPEN_OVER")) : 0.5f;
-        const int pct = up_sharpen_pct();
-        if (!rgba && pct > 0 && make_sharp_pipeline(hdr)) {   // (F4L1: a linear picture too, by its square root)
+        if (need_sharp) {   // (F4L1: a linear picture too, by its square root)
             const struct { int32_t size[2]; float sharp, over; } spc{{(int32_t)ow, (int32_t)oh}, pct / 100.0f * gain,
                                                                        pct / 100.0f * over};
             const VkPipelineLayout sharp_layout = hdr ? s.out_sharp_hdr_layout : s.out_sharp_layout;

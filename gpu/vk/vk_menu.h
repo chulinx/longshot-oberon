@@ -45,6 +45,7 @@ struct Options {
                           // 4 AMD FSR 4, 5 its native AA (a build with FSR 4 only). upscaler_rows.h; vk_temporal.cpp. Saved as dlss
     int dlss_model = 0;   // DLSS's network, by its preset: 0 K (transformer), 1 M, 2 L (second-generation transformer), 3 NVIDIA's
                           // default (upscaler_rows.h model_preset; vk_dlss.cpp). RX_VK_DLSS_PRESET over it
+    int game_aa = 1;      // (UP47, upstream #4871; AA1) the game's own SMAA: 0 On, 1 Auto (left out where the upscaler smooths edges itself), 2 Off
 #ifdef __PROSPERO__
     int sharpness = 30;   // 0 to 100 (PS5 default 30)
 #else
@@ -140,6 +141,7 @@ struct Options {
     int skip_title = 0;   // (longshot) start with the most recent save, pressing through the title and its file list (host/game_autoload.c); read at the start
     int framegen_120 = 0;   // (2026-12-24, FG120; PS5) with the game at 60, made frames up to 120 where the output runs at 119.88 Hz (host/ps5/hos_sdl_ps5.c)
                             // experimental, off by default. Last in the struct: what was compiled before it still finds the others
+    int vrr = 1;            // (VRR2; PS5) a variable refresh where the screen and the console have it (vk_replay.cpp vrr_ask: when it rests)
 };
 extern Options opts;
 constexpr int kAutoPreset = 6;   // (the Quality preset Auto (this PC): menu_auto_for_gpu, auto_settings.h)

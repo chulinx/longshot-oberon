@@ -51,6 +51,8 @@ Each is a runtime switch where it can be, so the game's own path stays reachable
   hos_co_reset_at says, the culling's choice of its depth block (hos_co_depth_pick, in patch_light_stamp's place), and a look at
   hos_co_owed at the heads of the functions that first write what the GPU may still read. RX_VK_CO_NOWAIT, RX_VK_CO_LATE and
   RX_VK_CO_DEPTH_OLD =0: the game's own at each.
+- (2026-12-31, MIC1) The microphone's three filter loops (host/ps5/mic_fir.c): a call in front of each does all its taps but the last. HOS_PS5_MIC_FIR=0:
+  the game's own do them all.
 """
 import collections
 import glob
@@ -1467,6 +1469,40 @@ def patch_sound_stop_queue(s):
     return out, 1
 
 
+# (2026-12-31, MIC1) The game's analysis of the microphone (the 0x8338 module, on its low-priority sound thread) runs each sample through three circular filters, 513, 513
+# and 1025 taps, a tap at a time; while a loud note lasted the thread filled its core and the frame rate went with it (longshot-oberon #84, whose cause chulinx found). A call
+# in front of each loop does all the taps but the last (host/ps5/mic_fir.c), and the loop itself the last one, so what it leaves in the registers is its own
+MIC_DECL = "extern void hos_mic_fir(uint64_t coef, uint64_t ring, uint64_t *count, uint32_t unit, uint64_t *at, uint64_t *sum, uint32_t taps);\n"
+MIC_MARK = "   /* (recomp/game_patches.py MIC1) */\n"
+MIC_LOOPS = (
+    ("void f_8338efe0(Ctx *__restrict A64_NOESC c) {", "L_8338f02c:;\n", "    hos_mic_fir(c->x[0], c->x[9], &c->x[8], 1, &c->x[12], &c->vreg[0][0], 1025);"),
+    ("void f_8338d510(Ctx *__restrict A64_NOESC c) {", "L_8338d908:;\n", "    hos_mic_fir(c->x[8], c->x[10], &c->x[9], 4, &c->x[12], &c->vreg[0][0], 513);"),
+    ("void f_8338d510(Ctx *__restrict A64_NOESC c) {", "L_8338de5c:;\n", "    hos_mic_fir(c->x[8], c->x[10], &c->x[9], 4, &c->x[12], &c->vreg[0][0], 513);"),
+)
+
+
+def patch_mic_fir(s):
+    """MIC1's calls in front of the microphone's filter loops: (the text, how many of the 3 loops it has)."""
+    found = 0
+    for head, label, call in MIC_LOOPS:
+        at = _function(s, head)
+        if at is None:
+            continue
+        start, end = at
+        body = s[start:end]
+        line = call + MIC_MARK
+        if line + label in body:
+            found += 1
+            continue
+        if body.count(label) != 1:
+            continue
+        s = s[:start] + body.replace(label, line + label, 1) + s[end:]
+        found += 1
+    if found and MIC_DECL not in s:
+        s = s.replace('#include "a64.h"\n', '#include "a64.h"\n' + MIC_DECL, 1)
+    return s, found
+
+
 def patch_file(s, name, protect_hearts=False):
     """One lifted file's patches (apply(), and recomp/chunks.py edit_c, a process per file): (its text, the places counted in it, the
     lines to print). The counts add up over the files; report() decides from the sums"""
@@ -1676,6 +1712,11 @@ def patch_file(s, name, protect_hearts=False):
     if ssq != out:
         lines.append("game_patches: sound-stop queue mutex wrap (#3474) in " + name)
     out = ssq
+    mic, found = patch_mic_fir(out)   # (MIC1)
+    counts["microphone filters"] += found
+    if mic != out:
+        lines.append("game_patches: the microphone's filters, eight taps at a time (MIC1), in " + name)
+    out = mic
     return out, counts, lines
 
 
@@ -1724,6 +1765,8 @@ def report(paths, counts, protect_hearts=False):
         print("game_patches: WARNING: the handheld LOD/foliage/fog env switches were found at %d of 4 places" % total["handheld knobs"])
     if total["sound stop queue"] != 1:   # (longshot #3474: without it Adult forest maze can crash on sound-stop queue overflow)
         print("game_patches: WARNING: the sound-stop queue add f_833316a0 was found %d times, not once" % total["sound stop queue"])
+    if total["microphone filters"] != len(MIC_LOOPS):   # (MIC1: a loud note into the microphone holds the frame rate down without them)
+        print("game_patches: WARNING: the microphone's filter loops were found %d times, not %d" % (total["microphone filters"], len(MIC_LOOPS)))
     if total["job barrier waits"] != len(BARRIER_SITES):   # (longshot #1662: without them the job barriers sleep 20 us, as before)
         print("game_patches: WARNING: the job barriers were found in %d of %d functions"
               % (total["job barrier waits"], len(BARRIER_SITES)))

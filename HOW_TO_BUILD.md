@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > **kstuff and ShadowMount (ShadowMountPlus) are mandatory.** Both must be running on the console, or the title does not start.
 
-This builds the PS5 title (`PPSA93339`) from **your own** game file. The release zip (`longshot-oberon-4.6.0.zip`)
+This builds the PS5 title (`PPSA93339`) from **your own** game file. The release zip (`longshot-oberon-4.7.0.zip`)
 carries the source and every tool the build needs; nothing is downloaded and nothing is installed (on macOS, Homebrew's
 compiler is used instead, see below). All three builders make the same `dist/PPSA93339` from the same zip and game file.
 
@@ -24,6 +24,8 @@ compiler is used instead, see below). All three builders make the same `dist/PPS
   mandatory**. Also elfldr and an FTP server.
 
 If builds fail in random places, test the PC's memory (MemTest86) and turn off XMP/EXPO before trusting a build.
+A step that crashes is started again by itself, twice at most. If the build stops because a file of the translated game was
+damaged, run it again: it translates the game anew.
 
 ## Linux or WSL
 
@@ -31,9 +33,9 @@ Unzip **inside Linux or WSL** (your Linux home folder, not a Windows drive: it b
 
 ```bash
 cd ~
-cp /mnt/c/Users/<you>/Downloads/longshot-oberon-4.6.0.zip .   # WSL: from the Windows Downloads folder
+cp /mnt/c/Users/<you>/Downloads/longshot-oberon-4.7.0.zip .   # WSL: from the Windows Downloads folder
 sudo apt install -y unzip                                       # if unzip is missing
-unzip longshot-oberon-4.6.0.zip
+unzip longshot-oberon-4.7.0.zip
 cd longshot_oberon
 bash build.sh /mnt/d/Games/game.nup                              # a Windows path is under /mnt/<drive>/
 ```
@@ -60,7 +62,7 @@ Community-maintained and **unconfirmed/untested by the maintainer**; Linux/WSL a
 
 ```bash
 brew install llvm lld coreutils python@3.12
-unzip longshot-oberon-4.6.0.zip
+unzip longshot-oberon-4.7.0.zip
 cd longshot_oberon
 "$(brew --prefix python@3.12)/bin/python3.12" -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
@@ -99,9 +101,9 @@ You **do not** need to re-extract or recompile the whole game when updating:
 2. If you unzipped into a fresh folder, move or copy your previous `work/` folder (and `game.nup`) into the new `longshot_oberon/` folder before building.
 3. Run `build.sh` or `build.cmd` as usual. Anything unchanged (`work/lift/`, `work/assets/longshot_shaders.bin`, and compiled game chunks) is reused automatically; only changed source files, updated prompts/assets, and the link run again (usually a few minutes).
 
-Coming from 4.5.0, only the renderer and the runtime are compiled again. Coming from an older release, the game's program is translated to C again once (5 to 15 minutes) and all of it is compiled again.
+4.7.0 translates the game's program to C again once (5 to 15 minutes), then compiles the renderer, the runtime and the few game files that changed. Coming from a release before 4.5.0, all of it is compiled again.
 
-On the console, keep your `cache/` folder (the shader stamp `2ad58d0865030a27` is unchanged) and your saves, and replace the rest of the title folder with the new `dist/PPSA93339`, including `longshot_env.txt`, `fonts/`, and `prompts/`. **Coming from a version before 3.3.0-bugfix, copy at least `eboot.bin`, `prompts/` and `fonts/` over.** Keep your `lossless/` folder if you have one. Your `longshot_options.ini` can stay. **For HDR, copy `sce_sys/param.json` too** (new in 4.6.0): the console takes HDR10 only from a title whose `param.json` says so. If you keep your own `longshot_env.txt`, compare it with the shipped one first: the builder leaves the one it replaced in `dist/` as `longshot_env.previous.txt`.
+On the console, keep your `cache/` folder (the shader stamp `2ad58d0865030a27` is unchanged) and your saves, and replace the rest of the title folder with the new `dist/PPSA93339`, including `longshot_env.txt`, `fonts/`, and `prompts/`. **Coming from a version before 3.3.0-bugfix, copy at least `eboot.bin`, `prompts/` and `fonts/` over.** Keep your `lossless/` and `qssr/` folders if you have them. **For 4.7.0, take the new `longshot_options.ini` as well:** the 1440p default is in it (it also puts your own menu settings and button layout back to the defaults). **Copy `sce_sys/param.json` too:** the console takes HDR10 (since 4.6.0) and VRR (since 4.7.0) only from a title whose `param.json` says so. If you keep your own `longshot_env.txt`, compare it with the shipped one first: the builder leaves the one it replaced in `dist/` as `longshot_env.previous.txt`.
 
 Everything in `dist/PPSA93339` that was made from your game (`eboot.bin`, `image.bin`, `longshot_shaders.bin`,
 `prompts/`, `loading_icon.bin`) is yours alone: don't share it.
@@ -111,7 +113,7 @@ Everything in `dist/PPSA93339` that was made from your game (`eboot.bin`, `image
 ```bash
 git clone https://github.com/rimidalv333/longshot-oberon.git
 cd longshot-oberon
-unzip -q ../longshot-oberon-4.6.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
+unzip -q ../longshot-oberon-4.7.0.zip 'longshot_oberon/deps/*' -d /tmp/lo && mv /tmp/lo/longshot_oberon/deps .
 bash build.sh /path/to/game.nup      # or build.cmd on Windows
 ```
 

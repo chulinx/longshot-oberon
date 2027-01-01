@@ -48,7 +48,9 @@
 #include "vk_paths.h"
 #include "pipeline_cache_file.h"
 #include "vk_draw.h"
+#include "draw_box.h"     // (UP47, upstream #4864: non-overlapping depth-reading draws share one render pass)
 #include "draw_key.h"     // (the draw path's questions answered from their arguments alone: pipe_same, dyn_same, ...)
+#include "sun_jitter_bias.h"   // (UP47, upstream #4434: sun shadow cascade slope bias under temporal camera jitter)
 #include "flat_map.h"
 #include "vk_menu.h"          // (opts.anisotropy: the Anisotropic filtering row; resolution_scale)
 #include "upscaler_rows.h"    // (upscale_lod_bias: which upscalers draw the 3D smaller)
@@ -4106,7 +4108,7 @@ float upscale_lod_bias() {
     // the output's own texture detail for FSR to resolve, sharper distant and slanted surfaces; some shimmer on fine patterns
     // is its cost. Off unless set
     static const bool fsr_lod = getenv("RX_VK_FSR_LOD") && atoi(getenv("RX_VK_FSR_LOD")) != 0;
-    if (fsr_lod && (up == (int)upscaler_rows::FSR3 || upscaler_rows::is_fsr4(up))) {
+    if (fsr_lod && (up == (int)upscaler_rows::FSR3 || upscaler_rows::is_fsr4(up) || up == (int)upscaler_rows::QSSR)) {   // (QSR1: and QSSR)
         // (LB2: the share the upscale really draws from, temporal_render_share; the row's own before the first, which read 100 %
         // on the base PS5 for its 1746 of 1920 and gave -0.58 for -0.72)
         const int drawn = temporal_render_share(), share = drawn > 0 ? drawn : resolution_scale();
@@ -5230,6 +5232,7 @@ struct DescWriter {
     struct DepthSample {   // (DS1)
         Texture* tex;
         size_t img_index;
+        const Shader::TextureDescriptor* by;   // (UP47, #4864)
     };
     std::vector<VkWriteDescriptorSet> writes;
     std::vector<VkDescriptorBufferInfo> bufs;
@@ -5259,6 +5262,7 @@ TLS_OBJECT(dw, DescWriter)
 TLS_OBJECT(draw_sampled, std::vector<const Texture*>)   // (the textures the descriptors being built sample or store)
 TLS_OBJECT(gfx_sampled, std::vector<const Texture*>)    // (the last draw's: kept while its descriptors are reused)
 TLS_OBJECT(gfx_depth_sampled, std::vector<Texture*>)    // (DS1: the last graphics draw's sampled depth/stencil textures)
+TLS_OBJECT(gfx_depth_by, std::vector<const Shader::TextureDescriptor*>)   // (UP47, #4864: descriptor each depth texture is read through)
 
 /// Fills dw with the program's descriptors for the bound state (bindings in Eden's order). Storage the program
 /// writes is noted: textures it stores into are GPU-written, buffers it stores into are stamped (vk_memory.cpp).
@@ -6794,7 +6798,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if (is_table && lean && k && handle == table[k - 1]) {
                     const VkDescriptorImageInfo again = out.imgs.back();
                     if (!out.depth_samples.empty() && out.depth_samples.back().img_index + 1 == out.imgs.size())
-                        out.depth_samples.push_back({out.depth_samples.back().tex, out.imgs.size()});
+                        out.depth_samples.push_back({out.depth_samples.back().tex, out.imgs.size(), &d});
                     out.imgs.push_back(again);
                     if (!handle && d.is_depth) lit_again++;
                     continue;
@@ -6832,7 +6836,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                         desc_tex_note(handle, htex);
                         if (tex_memo_written(*e)) draw_sampled().push_back(htex);
                         const bool depth_img = e->depth_tex && texture_ds_layouts();   // (ds_tracked)
-                        if (depth_img) out.depth_samples.push_back({htex, out.imgs.size()});
+                        if (depth_img) out.depth_samples.push_back({htex, out.imgs.size(), &d});
                         const VkDescriptorImageInfo img{e->sampler, e->view,
                             depth_img ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
                         if (draw_overhead_lean::image_unbindable(img, dev.null_descriptor)) out.unbindable_image = true;
@@ -6903,7 +6907,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                                (void*)view, view ? "" : " (dummy)");
                 if (view && tex && tex->gpu_written) draw_sampled().push_back(tex);
                 const bool depth_img = view && ds_tracked(tex);   // (DS1: sampled in DEPTH_STENCIL_READ_ONLY_OPTIMAL)
-                if (depth_img) out.depth_samples.push_back({const_cast<Texture*>(tex), out.imgs.size()});
+                if (depth_img) out.depth_samples.push_back({const_cast<Texture*>(tex), out.imgs.size(), &d});
                 const bool fd_was_null = !view;
                 bool fd_was_dd = false;
                 if (!view && d.is_depth && depth_dummies.view[(int)vt]) {   // (base PS5: lit, not shadowed: DepthDummies)
@@ -7689,6 +7693,7 @@ struct Pass {
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
     uint16_t written = 0;                  // (its targets written so far: colour i bit i, depth bit 8)
     uint16_t sampled_alone = 0;            // (FBRUN1: of sampled_targets, those a draw sampled without writing them itself)
+    draw_box::Seen boxes;                  // (UP47, upstream #4864: where its draws touched its depth)
     uint64_t rt_serial = ~0ull;
 };
 TLS_OBJECT(pass, Pass)
@@ -8038,8 +8043,12 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at, VkImageAspectFlags depth
     ps.draws = 0, ps.format0 = at.n ? at.color_format[0] : at.depth_format;
     ps.wm_or = 0, ps.wm_n = 0;
     ps.clears = 0, ps.first_prog = 0;
-    ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0, ps.sampled_alone = 0;
-    if (goes_on) ps.sampled_targets = pass_left.sampled_targets, ps.written = pass_left.written, ps.sampled_alone = pass_left.sampled_alone;   // (FBR1)
+    ps.sampled.clear(), ps.sampled_targets = 0, ps.written = 0, ps.sampled_alone = 0, ps.boxes.clear();
+    if (goes_on) {
+        ps.sampled_targets = pass_left.sampled_targets, ps.written = pass_left.written, ps.sampled_alone = pass_left.sampled_alone;   // (FBR1)
+        ps.boxes.loose = true;   // (UP47, #4864: conservative across FBR1 mesh resume)
+    }
+    if (depth_clear_aspect) ps.boxes.loose = true;
     pass_left.cmd = VK_NULL_HANDLE;
     vkCmdBeginRendering(cmd, &ri);
     ps.open = true;
@@ -8087,6 +8096,7 @@ struct DynFast {
     VkPrimitiveTopology topo = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     bool mesh = false;
     bool fallback = false;
+    float sun = 0.0f;   // (UP47, upstream #4434: sun cascade slope bias under temporal camera jitter)
 };
 /// What this thread's command buffer has bound, which the next draw does not bind or set again: the pipeline, the vertex
 /// streams, the index buffer, the dynamic state and the graphics descriptors. One object a recording thread (bound()), so
@@ -8222,6 +8232,28 @@ int dyn_pack(const NvnState& s, const Targets& at, VkPrimitiveTopology topo, boo
     return atb + 8;
 }
 
+/// (UP47, upstream #4434) Slope bias on the sun shadow cascades while a temporal upscaler's camera jitter is active
+/// (sun_jitter_bias.h; RX_VK_SUN_JITTER_BIAS=0 turns it off).
+static float sun_bias_slope(const NvnState& s, const Targets& at, const Program& p, float cascade_units, float cascade_slope) {
+    static const bool enabled = !getenv("RX_VK_SUN_JITTER_BIAS") || atoi(getenv("RX_VK_SUN_JITTER_BIAS")) != 0;
+    if (!enabled) return 0.0f;
+    if (!sun_jitter::sun_map(at.n, at.depth != nullptr && at.depth_format == VK_FORMAT_D16_UNORM, at.width, at.height))
+        return 0.0f;
+    const uint32_t lines = temporal_jitter_size(1);
+    sun_jitter::Draw d;
+    d.jittered = lines > 0;
+    if (!d.jittered) return 0.0f;
+    d.own_bias = (s.poly.offset_en != 0 && (s.poly_offset[0] != 0.0f || s.poly_offset[1] != 0.0f)) ||
+                 cascade_units != 0.0f || cascade_slope != 0.0f;
+    if (d.own_bias) return 0.0f;
+    for (const Stage& st : p.stages)
+        if (st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT && !st.info.texture_descriptors.empty()) {
+            d.cut_out = true;
+            break;
+        }
+    return sun_jitter::wanted(d) ? sun_jitter::slope(lines) : 0.0f;
+}
+
 // (TURBO1 Phase 0b, upstream #4274) O(1) generation skip for dynamic_state() when nothing affecting dynamic state changed.
 [[gnu::noinline]] void dyn_fast_note_gen(DynFast& f, const NvnState& s, const Targets& at, VkPrimitiveTopology topo,
                                          bool mesh, const Program& p) noexcept {
@@ -8243,6 +8275,7 @@ inline bool dynamic_state_gen_hit(const NvnState& s, const Targets& at, VkPrimit
     if (cb.dyn_fast.topo != topo || cb.dyn_fast.mesh != mesh || cb.dyn_fast.fallback != p.fallback) return false;
     if (cb.dyn_fast.wm_sig != program_wm_sig(p)) return false;
     if (cb.dyn_fast.tex_dgen != texture_destroy_generation()) return false;
+    if (cb.dyn_fast.sun != sun_bias_slope(s, at, p, 0.0f, 0.0f)) return false;
     Pass& ps = pass();
     ps.wm_or |= cb.dyn_fast.wm0, ps.wm_n = cb.dyn_fast.wm_n;
     FINE_N(FC_DYN_FAST, 1);
@@ -8257,7 +8290,14 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     uint32_t du[kDynU];
     uint8_t db[160];
     const int nb = dyn_pack(s, at, topo, mesh, p.fallback, program_wm_sig(p), df, du, db);
-    if (!dump_on() && cb.dyn_valid && cb.dyn_fast.on && cb.dyn_fast.nb == nb &&
+    static float cascade_u = 0.0f, cascade_s = 0.0f;
+    static const bool cascade_parsed = [] {
+        if (const char* e = getenv("RX_VK_CASCADE_BIAS")) sscanf(e, "%f,%f", &cascade_u, &cascade_s);
+        return true;
+    }();
+    (void)cascade_parsed;
+    const float sun = sun_bias_slope(s, at, p, cascade_u, cascade_s);
+    if (!dump_on() && cb.dyn_valid && cb.dyn_fast.on && cb.dyn_fast.sun == sun && cb.dyn_fast.nb == nb &&
         dyn_same(df, kDynF, du, kDynU, db, nb, cb.dyn_fast.fp, cb.dyn_fast.up, cb.dyn_fast.raw)) {
         ps.wm_or |= cb.dyn_fast.wm0, ps.wm_n = cb.dyn_fast.wm_n;   // (the pass trace still sees the masks)
         FINE_N(FC_DYN_FAST, 1);
@@ -8336,6 +8376,7 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
             }
             if (cu != 0 || cs != 0) d.bias[0] += cu, d.bias[2] += cs, d.bias_en = true;
         }
+        if (sun != 0.0f) d.bias[0] = 0.0f, d.bias[1] = 0.0f, d.bias[2] = sun, d.bias_en = VK_TRUE;
     }
     d.cull = sw().no_cull ? VK_CULL_MODE_NONE
            : s.poly.cull == NVN_FACE_FRONT ? VK_CULL_MODE_FRONT_BIT
@@ -8488,7 +8529,7 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     }
     cb.dyn = d;
     cb.dyn_valid = true;
-    cb.dyn_fast.on = true, cb.dyn_fast.nb = nb;
+    cb.dyn_fast.on = true, cb.dyn_fast.nb = nb, cb.dyn_fast.sun = sun;
     std::memcpy(cb.dyn_fast.fp, df, sizeof df);
     std::memcpy(cb.dyn_fast.up, du, sizeof du);
     std::memcpy(cb.dyn_fast.raw, db, (size_t)nb);
@@ -8855,7 +8896,7 @@ void reactive_scene_draw(VkCommandBuffer cmd, const Program& p, const NvnState& 
         // reactive mask off and the rain gone again)
         const MkwVkJitter chain_s = temporal_scene_sample();
         const bool chain = chain_s.width != 0;   // (one upscaler at a time: the chain's engine, else FSR 3.1)
-        if (chain && (upscaler_rows::is_fsr4(temporal_mode()) || upscaler_rows::is_xess(temporal_mode())))
+        if (chain && (upscaler_rows::is_fsr4(temporal_mode()) || upscaler_rows::is_xess(temporal_mode()) || temporal_mode() == upscaler_rows::QSSR))   // (QSR1: nor QSSR)
             seen = {now, 0, 0};
         else {
             const MkwVkJitter sz = chain ? chain_s : fsr3_inputs::scene_sample();
@@ -8903,6 +8944,174 @@ bool depth_writes_enabled(const NvnState& s, const Targets& at) {
                            ((s.stencil_mask[0] & 0xFF) != 0 || (s.stencil_mask[1] & 0xFF) != 0);
     return depth_w || stencil_w;
 }
+static bool feedback_runs_on() {   // (FBRUN1: draw_hazards)
+    static const bool on = !getenv("RX_VK_FEEDBACK_RUNS") || atoi(getenv("RX_VK_FEEDBACK_RUNS")) != 0;
+    return on;
+}
+// ---- (UP47, upstream #4864) Where a rigid model draw lands (draw_box.h; RX_VK_DRAW_BOXES=0: off) ----
+enum BoxWhy { BOX_OK, BOX_PROGRAM, BOX_READ, BOX_SHAPE, BOX_CONSTANTS, BOX_MODEL };
+struct DrawBox { BoxWhy why = BOX_PROGRAM; draw_box::Rect r; };
+thread_local bool g_draw_boxes = true;
+thread_local const DrawArgs* box_args = nullptr;
+thread_local bool box_made = false;
+thread_local DrawBox box_now;
+
+static bool box_reads_true(uint64_t guest, uint64_t size) {
+    return guest && !memory_gpu_wrote_after(guest, size, memory_gpu_done()) && memory_mirrored(guest, size);
+}
+static const draw_box::Bounds* model_bounds(const NvnState& s, const DrawArgs& d, uint32_t attribute) {
+    if (attribute >= (uint32_t)std::max(0, (int)s.nvattr)) return nullptr;
+    const nvn_va_st a = *reinterpret_cast<const nvn_va_st*>(&s.vattr[attribute]);
+    if (a.stream >= 15) return nullptr;
+    const uint32_t stride = s.vstream[a.stream].stride;
+    const NVNbufferRange& vb = s.vbuf[a.stream];
+    const bool half = a.fmt == NVN_FORMAT_RGBA16F;
+    const uint32_t size = half ? 8 : 12;
+    if ((a.fmt != NVN_FORMAT_RGB32F && !half) || !stride || s.vstream[a.stream].divisor || !vb.address || !vb.size) return nullptr;
+    if (d.itype < 0 || d.itype > 2 || d.count <= 0 || d.count > (1 << 20) || d.first < 0 || !d.ibuf) return nullptr;
+    const uint64_t unit = 1ull << d.itype, ifrom = d.ibuf + (uint64_t)d.first * unit, ibytes = (uint64_t)d.count * unit;
+    uint64_t key = mix(mix(mix(vb.address, vb.size), (uint64_t)stride << 32 | (uint64_t)half << 31 | a.offset), ifrom);
+    key = mix(mix(key, (uint64_t)(uint32_t)d.count << 32 | (uint32_t)d.base_vertex), (uint64_t)d.itype);
+    const auto guest = [](uint64_t gpu) { return gpu < (1ull << 40) ? gpu : host->gpu_guest(gpu); };
+    const uint64_t gv = guest(vb.address), gi = guest(ifrom);
+    if (!box_reads_true(gv, vb.size) || !box_reads_true(gi, ibytes)) return nullptr;
+    struct Model { draw_box::Bounds b; uint32_t gen = 0; uint64_t done = 0; bool ok = false; };
+    static thread_local std::unordered_map<uint64_t, Model> known;
+    if (known.size() > 8192) known.clear();
+    Model& m = known[key];
+    if (m.gen && !memory_written_since(gv, vb.size, m.gen) && !memory_written_since(gi, ibytes, m.gen) &&
+        !memory_gpu_wrote_after(gv, vb.size, m.done) && !memory_gpu_wrote_after(gi, ibytes, m.done))
+        return m.ok ? &m.b : nullptr;
+    // (an update the stream made before this place, not in the game's memory yet: looked at again once it is)
+    if (!ub_none_over(vb.address, vb.size) || !ub_none_over(ifrom, ibytes)) return m = {}, nullptr;
+    m = {}, m.done = memory_gpu_done();
+    m.gen = std::max<uint32_t>(1, memory_generation());
+    static thread_local std::vector<uint8_t> ib, vtx;
+    static thread_local std::vector<uint64_t> at;
+    ib.resize(ibytes), at.clear();
+    if (!memory_read_as_submitted(ifrom, ib.data(), ibytes)) return nullptr;
+    uint64_t lo = UINT64_MAX, hi = 0;
+    for (int i = 0; i < d.count; i++) {
+        uint32_t v = 0;
+        std::memcpy(&v, ib.data() + (size_t)i * unit, unit);
+        const int64_t k = (int64_t)v + d.base_vertex;
+        if (k < 0) return nullptr;
+        at.push_back((uint64_t)k), lo = std::min(lo, (uint64_t)k), hi = std::max(hi, (uint64_t)k);
+    }
+    if (at.empty() || hi * stride + a.offset + size > vb.size) return nullptr;
+    const uint64_t bytes = (hi - lo) * stride + size;
+    if (bytes > (64u << 20)) return nullptr;
+    vtx.resize(bytes);
+    if (!memory_read_as_submitted(vb.address + lo * stride + a.offset, vtx.data(), bytes)) return nullptr;
+    for (const uint64_t k : at) {
+        const uint8_t* const from = vtx.data() + (k - lo) * stride;
+        float v[3];
+        if (half) {
+            uint16_t h[3];
+            std::memcpy(h, from, sizeof h);
+            for (int c = 0; c < 3; c++) v[c] = draw_box::half_float(h[c]);
+        } else {
+            std::memcpy(v, from, sizeof v);
+        }
+        if (!draw_box::add(m.b, v)) return nullptr;
+    }
+    m.ok = true;
+    return &m.b;
+}
+static bool box_constants(const NvnState& s, int stage, uint32_t bank, uint32_t words, std::vector<float>& out) {
+    if (bank < 3 || bank >= 3 + 16) return false;
+    const nvn_p_bind_buf& u = s.ubo[stage][bank - 3];
+    const uint64_t bytes = (uint64_t)words * 4;
+    if (!u.addr || u.size < bytes) return false;
+    const uint64_t guest = u.addr < (1ull << 40) ? u.addr : host->gpu_guest(u.addr);
+    if (!box_reads_true(guest, bytes)) return false;
+    out.resize(words);
+    return ub_read(u.addr, out.data(), bytes);
+}
+static bool box_reads_own(const NvnState& s, const Targets& at, const Stage& frag) {
+    const auto& read = gfx_depth_sampled();
+    const auto& by = gfx_depth_by();
+    if (read.size() != by.size() || !at.depth || at.depth->levels != 1 || at.depth->layers != 1 ||
+        at.depth->width != at.width || at.depth->height != at.height)
+        return false;
+    ptrdiff_t n = 0;
+    static thread_local std::vector<float> c;
+    const draw_shape::OwnRead* last = nullptr;
+    for (size_t i = 0; i < read.size(); i++) {
+        if (read[i] != at.depth) continue;
+        n++;
+        const auto& list = frag.info.texture_descriptors;
+        if (list.empty() || !by[i] || by[i] < &list.front() || by[i] > &list.back()) return false;
+        const auto& d = *by[i];
+        const auto own = std::find_if(frag.shape->own.begin(), frag.shape->own.end(), [&](const draw_shape::OwnRead& r) {
+            return r.handle_bank == d.cbuf_index && r.handle_offset == d.cbuf_offset;
+        });
+        if (own == frag.shape->own.end() || d.count != 1) return false;
+        if (last && last->bank == own->bank && last->word_x == own->word_x && last->word_y == own->word_y) continue;
+        last = &*own;
+        if (!box_constants(s, 1, own->bank, std::max(own->word_x, own->word_y) + 1, c)) return false;
+        const auto one = [](float scale, uint32_t size) { return std::fabs(scale * (float)size - 1.0f) <= 1e-5f; };
+        if (!one(c[own->word_x], at.width) || !one(c[own->word_y], at.height)) return false;
+    }
+    return n && std::count(gfx_sampled().begin(), gfx_sampled().end(), at.depth) <= n;
+}
+static DrawBox draw_box_of(const Program& p, const NvnState& s, const DrawArgs& d, const Targets& at) {
+    if (p.stages.size() != 2 || !p.stages[1].shape || p.mesh || p.fallback) return {};
+    const draw_shape::Shape& shape = *p.stages[1].shape;
+    if (!box_reads_own(s, at, p.stages[1])) return {BOX_READ, {}};
+    if (d.prim < NVN_DRAW_PRIMITIVE_TRIANGLES || d.prim > NVN_DRAW_PRIMITIVE_POLYGON || s.poly.mode != 2 || d.mesh || !d.indexed ||
+        d.indirect || d.count_addr || d.instances > 1 || at.samples != VK_SAMPLE_COUNT_1_BIT)
+        return {BOX_SHAPE, {}};
+    static thread_local std::vector<float> words[8];
+    if (shape.position.banks.size() > 8) return {BOX_CONSTANTS, {}};
+    for (size_t i = 0; i < shape.position.banks.size(); i++)
+        if (!box_constants(s, 0, shape.position.banks[i].bank, shape.position.banks[i].words, words[i])) return {BOX_CONSTANTS, {}};
+    static thread_local std::vector<draw_box::Affine> steps;
+    draw_box::Affine clip[4];
+    const auto word = [&](uint32_t bank, uint32_t n) {
+        size_t i = 0;
+        while (shape.position.banks[i].bank != bank) i++;
+        return words[i][n];
+    };
+    if (!draw_box::place(shape.position, steps, clip, word)) return {BOX_CONSTANTS, {}};
+    const draw_box::Bounds* const b = model_bounds(s, d, shape.position.attribute);
+    if (!b) return {BOX_MODEL, {}};
+    draw_box::Port port{s.viewport[0][0], s.viewport[0][1], s.viewport[0][2], s.viewport[0][3]};
+    if (port.w == 0.0f && port.h == 0.0f) port = {0, 0, (float)at.width, (float)at.height};
+    draw_box::Rect in{0, 0, (int32_t)at.width, (int32_t)at.height};
+    if (s.scissor[2] > 0 && s.scissor[3] > 0)
+        in = {std::max(0, s.scissor[0]), std::max(0, s.scissor[1]),
+              std::min<int32_t>(s.scissor[0] + s.scissor[2], (int32_t)at.width),
+              std::min<int32_t>(s.scissor[1] + s.scissor[3], (int32_t)at.height)};
+    return {BOX_OK, draw_box::blocks(draw_box::of(clip, *b, port, in, !s.depth_clamp))};
+}
+static const DrawBox& draw_box_now(const Program& p, const NvnState& s, const Targets& at) {
+    if (!box_made) box_now = box_args ? draw_box_of(p, s, *box_args, at) : DrawBox{}, box_made = true;
+    return box_now;
+}
+static bool draw_apart(const Program& p, const NvnState& s, const Targets& at, uint16_t writes, uint16_t samples) {
+    const Pass& ps = pass();
+    if (!g_draw_boxes || samples != (1u << 8) || !(writes & (1u << 8)) || (ps.sampled_targets & writes & ~(1u << 8))) return false;
+    if (ps.boxes.loose) return false;
+    const DrawBox& b = draw_box_now(p, s, at);
+    return b.why == BOX_OK && ps.boxes.free(b.r);
+}
+static void draw_box_note(const Program& p, const NvnState& s, const Targets& at, uint16_t writes, uint16_t samples) {
+    if (!((writes | samples) & (1u << 8))) return;
+    draw_box::Seen& seen = pass().boxes;
+    if (seen.loose) return;
+    if (!g_draw_boxes || samples != (1u << 8)) { seen.loose = true; return; }
+    // (FBRUN1 keeps a run of draws that each read and write the depth in one pass wherever they land: their boxes are only asked for after one that reads it alone)
+    if ((writes & (1u << 8)) && !(pass().sampled_alone & (1u << 8)) && feedback_runs_on()) { seen.loose = true; return; }
+    const DrawBox& b = draw_box_now(p, s, at);
+    if (b.why == BOX_OK) seen.add(b.r);
+    else seen.loose = true;
+}
+static void draw_boxes_begin_recording() {
+    static const bool env = !getenv("RX_VK_DRAW_BOXES") || atoi(getenv("RX_VK_DRAW_BOXES")) != 0;
+    g_draw_boxes = env;
+}
+
 uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, const Targets& at, uint16_t& samples) {
     Pass& ps = pass();   // (once: the accessor is a call and a thread-local read at each use. The same object for the thread's life: draw_begin_recording resets it in place)
     uint16_t writes = 0;
@@ -8949,7 +9158,7 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
     // pass. Only where every target in question is both read and written by this draw and by each draw before it that read it: a
     // draw that only reads a target, before or after one that writes it, gets its own pass as before.
     // RX_VK_FEEDBACK_RUNS=0: as before
-    static const bool runs = !getenv("RX_VK_FEEDBACK_RUNS") || atoi(getenv("RX_VK_FEEDBACK_RUNS")) != 0;
+    const bool runs = feedback_runs_on();
     const uint16_t conflict = writes & ps.sampled_targets;
     if (kind && runs && !(samples & ps.written & ~writes) && !(conflict & ~samples) && !(conflict & ps.sampled_alone)) {
         static std::atomic<int> told{0};
@@ -8958,6 +9167,7 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
                  "RX_VK_FEEDBACK_RUNS=0: a pass each)", (unsigned)conflict, (unsigned long long)p.key, ps.width, ps.height);
         kind = nullptr;
     }
+    if (kind && draw_apart(p, s, at, writes, samples)) kind = nullptr;   // (UP47, #4864: non-overlapping depth tiles)
     if (!kind) return writes;
     static int logged;
     if (logged++ < 8)
@@ -9129,7 +9339,7 @@ void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool dep
                                rect.extent.height == at.height;
         if (!same_open && full_rect && texture_ds_fastclear()) {
             begin_pass(cmd, at, aspect, val);
-            pass().written |= 1u << 8;
+            pass().written |= 1u << 8, pass().boxes.loose = true;
             st_clears++, pass().clears++;
             return;
         }
@@ -9141,7 +9351,7 @@ void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool dep
     ca.clearValue.depthStencil = val;
     const VkClearRect cr{rect, 0, 1};
     vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
-    pass().written |= 1u << 8;
+    pass().written |= 1u << 8, pass().boxes.loose = true;   // (UP47, #4864: a clear touches the depth where no box says so)
     st_clears++, pass().clears++;
 }
 
@@ -9177,6 +9387,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     (void)fine_read;
     rec_cmd = cmd;
     cmd_fast_begin_recording();        // (Longshot #2949, RX_VK_CMD_FAST read for the recording)
+    draw_boxes_begin_recording();      // (UP47, upstream #4864: RX_VK_DRAW_BOXES read for the recording)
     pipe_fast_begin_recording();       // (Longshot #2991, RX_VK_PIPE_FAST read for the recording)
     draw_overhead_lean_begin_recording();   // (Longshot #3048, RX_VK_DRAW_OVERHEAD_LEAN)
     push_words_bulk_begin_recording();      // (Longshot #3328, RX_VK_PUSH_WORDS_BULK)
@@ -13443,7 +13654,7 @@ bool par_resolve_apply_desc(const NvnState& s, const Program& p, const par_resol
     out.depth_samples.clear();
     for (uint32_t i = 0; i < pr.depth_n; i++) {
         const auto& ds = ar.depth_samples[pr.depth_off + i];
-        out.depth_samples.push_back({ds.tex, (size_t)ds.img_idx});
+        out.depth_samples.push_back({ds.tex, (size_t)ds.img_idx, static_cast<const Shader::TextureDescriptor*>(ds.by)});
     }
     desc_texs_fragile = pr.desc_texs_fragile != 0;
     desc_fp().assign(ar.desc_fp.data() + pr.desc_fp_off, ar.desc_fp.data() + pr.desc_fp_off + pr.desc_fp_n);
@@ -13837,7 +14048,7 @@ void par_resolve_draw_worker(const NvnState& s, const DrawArgs& d, const uint8_t
                     arena.desc_texs.push_back(htex);
                     if (htex->gpu_written) arena.sampled.push_back(htex);
                     const bool depth_img = meta.ds_layouts && is_depth_texture(htex);
-                    if (depth_img) arena.depth_samples.push_back({htex, (uint32_t)arena.imgs.size() - i0});
+                    if (depth_img) arena.depth_samples.push_back({htex, (uint32_t)arena.imgs.size() - i0, &td});
                     const VkDescriptorImageInfo img{hsamp, hview,
                         depth_img ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
                     if (draw_overhead_lean::image_unbindable(img, dev.null_descriptor)) unbindable = true;
@@ -14263,7 +14474,7 @@ void RunCheck::compare() const {
 /// (as draw() has them for a draw with colour and depth: the scene's camera, for the upscalers and the frames between, and a moving model's bones)
 bool run_env_temporal() {
     static const bool on = [] {
-        for (const char* name : {"RX_VK_DLSS", "RX_VK_FSR4", "RX_VK_XESS", "RX_VK_FSR", "RX_VK_FSR_FG", "RX_VK_DLSS_FG"})
+        for (const char* name : {"RX_VK_DLSS", "RX_VK_FSR4", "RX_VK_XESS", "RX_VK_FSR", "RX_VK_FSR_FG", "RX_VK_DLSS_FG", "RX_VK_QSSR"})
             if (const char* e = getenv(name); e && atoi(e) > 0) return true;
         return false;
     }();
@@ -14632,6 +14843,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     static const bool kEnvTemporalOrFg =
         (getenv("RX_VK_DLSS") && atoi(getenv("RX_VK_DLSS")) > 0) ||
         (getenv("RX_VK_FSR4") && atoi(getenv("RX_VK_FSR4")) > 0) ||
+        (getenv("RX_VK_QSSR") && atoi(getenv("RX_VK_QSSR")) > 0) ||
         (getenv("RX_VK_XESS") && atoi(getenv("RX_VK_XESS")) > 0) ||
         (getenv("RX_VK_FSR") && atoi(getenv("RX_VK_FSR")) > 0) ||
         (getenv("RX_VK_FSR_FG") && atoi(getenv("RX_VK_FSR_FG")) > 0) ||
@@ -15202,8 +15414,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     else if (!same_desc) gfx_sampled() = draw_sampled();
     if (!same_desc && texture_ds_layouts()) {   // (DS1)
         cb.desc.valid = false;
-        gfx_depth_sampled().clear();
-        for (const auto& ds : dw().depth_samples) gfx_depth_sampled().push_back(ds.tex);
+        gfx_depth_sampled().clear(), gfx_depth_by().clear();
+        for (const auto& ds : dw().depth_samples) gfx_depth_sampled().push_back(ds.tex), gfx_depth_by().push_back(ds.by);
     }
     static const bool barrier_every = env_on("RX_VK_BARRIER_EVERY_DRAW");   // (an experiment: a pass each)
     if (barrier_every) end_pass(cmd);
@@ -15218,6 +15430,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     uint16_t writes, samples;
     {
         FINE_SCOPE(FT_HAZARD);
+        box_args = &d, box_made = false;
         writes = draw_hazards(cmd, p, s, at, samples);
     }
     bool depth_fb = false;
@@ -15409,6 +15622,7 @@ fallback_next_record:
     ps.sampled_targets |= samples;
     ps.sampled_alone |= (uint16_t)(samples & ~writes);   // (FBRUN1)
     ps.written |= writes;
+    draw_box_note(p, s, at, writes, samples);   // (UP47, #4864)
     if (pl != cb.pipeline) {
         FINE_SCOPE(FT_BINDPL);
         FINE_N(FC_BIND_PIPE, 1);
@@ -15942,25 +16156,45 @@ bool upscale_stub(VkCommandBuffer cmd, const NvnState& s, uint64_t key) {
     nvn_tex out{}, in{};
     uint64_t out_area = 0, in_area = 0, in_h = 0, out_h = 0;
     uint64_t img_gpu[32]{}, tex_gpu[128]{};
+    uint64_t tex_w[128]{}, tex_h[128]{};   // (UP47, #4813: 0 for volume or internal network buffer)
+    bool out_shaped = false;
     int nimg = 0, ntex = 0;
     uint32_t ntex_slots = 0, nimg_slots = 0;   // (the program's own slots: later ones hold other passes' bindings)
     cs_slot_counts(s, &ntex_slots, &nimg_slots);
     ntex_slots = std::min(ntex_slots, 128u), nimg_slots = std::min(nimg_slots, 32u);
+    for (uint32_t i = 0; i < nimg_slots; i++) {
+        nvn_tex t;
+        nvn_view v;
+        bool hv = false;
+        if (s.img[5][i] && texture_of((int)(s.img[5][i] & 0xFFFFF), &t, &v, &hv)) img_gpu[nimg++] = t.gpu;
+    }
     for (uint32_t i = 0; i < ntex_slots; i++) {   // (what the pass samples: an image it also samples is an input, not the output)
         nvn_tex t;
         nvn_view v;
         bool hv = false;
-        if (s.tex[5][i] && texture_of((int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) tex_gpu[ntex++] = t.gpu;
+        if (!s.tex[5][i] || !texture_of((int)(s.tex[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
+        const bool own = std::find(img_gpu, img_gpu + nimg, t.gpu) != img_gpu + nimg;
+        if (t.d.depth <= 1 && !own) tex_w[ntex] = t.d.width, tex_h[ntex] = t.d.height;
+        tex_gpu[ntex++] = t.gpu;
     }
+    // (UP47, upstream #4813: prefer an output image whose aspect ratio matches a sampled picture within 2% and is no smaller)
+    const auto shaped = [&](const nvn_tex& t) {
+        for (int i = 0; i < ntex; i++) {
+            const uint64_t a = (uint64_t)t.d.width * tex_h[i], b = (uint64_t)t.d.height * tex_w[i];
+            if (a && b && t.d.width >= tex_w[i] && (a > b ? a - b : b - a) * 50 <= b) return true;
+        }
+        return false;
+    };
     for (uint32_t i = 0; i < nimg_slots; i++) {
         nvn_tex t;
         nvn_view v;
         bool hv = false;
         if (!s.img[5][i] || !texture_of((int)(s.img[5][i] & 0xFFFFF), &t, &v, &hv)) continue;
-        img_gpu[nimg++] = t.gpu;
         if (std::find(tex_gpu, tex_gpu + ntex, t.gpu) != tex_gpu + ntex) continue;
         const uint64_t a = (uint64_t)t.d.width * t.d.height;
-        if (t.d.depth <= 1 && a > out_area) out = t, out_area = a, out_h = s.img[5][i];
+        if (t.d.depth > 1) continue;
+        const bool like = shaped(t);
+        if (like == out_shaped ? a > out_area : like) out = t, out_area = a, out_h = s.img[5][i], out_shaped = like;
     }
     if (!out_area) return false;
     for (uint32_t i = 0; i < ntex_slots; i++) {
@@ -16416,6 +16650,50 @@ bool taau_stand_in(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
     }
     const char* keys = getenv("RX_VK_TAAU_KEYS") ? getenv("RX_VK_TAAU_KEYS") : "fd029a317a9a4b94";
     return typed_upscale(cmd, input_view, output_view, out, level, p.key, keys, true);
+}
+
+/// (UP47, upstream #4871) The game anti-aliases its own 3D after tone mapping: 26fe0c70ab9fc547 finds edges (Pass 1),
+/// 685adb41edc19de7 computes blend weights (Pass 2), and 6637ac1d052d22d4 blends and encodes the picture. Both can be
+/// replaced by fast zero clears, so that Pass 3 passes the unblurred picture straight through to the upscaler, which saves two
+/// full-screen compute passes a frame. The Anti-aliasing row: 0 On never, 2 Off always, 1 Auto (AA1, the default) where the
+/// upscaler smooths edges by itself, from the camera's jitter: FSR 4. FSR 3.1 draws without the jitter here (RX_VK_FSR_JITTER=0),
+/// and its edges were smoothed by nothing at all. RX_VK_GAME_AA=1: both passes run whatever the row says; =0: neither does.
+static bool game_aa_left_out(VkCommandBuffer cmd, const NvnState& s, const Program& p) {
+    constexpr uint64_t kEdgeKey = 0x26fe0c70ab9fc547ull;
+    constexpr uint64_t kWeightsKey = 0x685adb41edc19de7ull;
+    const bool is_edge = p.key == kEdgeKey;
+    const bool is_weights = p.key == kWeightsKey;
+    if (!is_edge && !is_weights) return false;
+    static const int env = [] {
+        const char* e = getenv("RX_VK_GAME_AA");
+        return e && *e ? atoi(e) : -1;
+    }();
+    if (env > 0) return false;
+    if (env != 0) {
+        const int row = opts.game_aa;
+        if (row <= 0 || (row == 1 && !temporal_jitter_size(1) && !fsr3_inputs::jitter_size(1))) return false;
+    }
+    if (p.stages.empty() || p.stages[0].info.image_descriptors.empty()) return false;
+    const Stage& st = p.stages[0];
+    const auto& od = st.info.image_descriptors[0];
+    const uint32_t handle = handle_of(s, st, od, 0);
+    Texture* out = nullptr;
+    uint32_t level = 0;
+    if (handle) texture_view_of(handle, VK_IMAGE_VIEW_TYPE_2D, ViewUse::Storage, image_format(od.format), &out, &level);
+    const bool format_ok = out && (out->format == VK_FORMAT_R8G8B8A8_UNORM ||
+                                   (is_edge && out->format == VK_FORMAT_R8G8_UNORM));
+    if (!format_ok || !out->image || out->aspect != VK_IMAGE_ASPECT_COLOR_BIT) return false;
+    end_pass(cmd);
+    full_barrier(cmd);
+    const VkClearColorValue none{};
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+    vkCmdClearColorImage(cmd, out->image, VK_IMAGE_LAYOUT_GENERAL, &none, 1, &range);
+    full_barrier(cmd);
+    texture_written(out);
+    static std::atomic<bool> told{false};
+    if (!told.exchange(true, std::memory_order_relaxed))
+        logf("vk: game SMAA edge + weight passes skipped (UP47, #4871; RX_VK_GAME_AA=1: keep)");
+    return true;
 }
 
 bool precompile_wanted() {
@@ -18292,6 +18570,7 @@ void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t
     if (fsr3_stand_in(cmd, s, p)) return framegen_hud_before(cmd, picture, picture_level), void(st_dispatches++);
     if (temporal_stand_in(cmd, s, p)) return framegen_hud_before(cmd, picture, picture_level), void(st_dispatches++);
     if (taau_stand_in(cmd, s, p)) return framegen_hud_before(cmd, picture, picture_level), void(st_dispatches++);
+    if (game_aa_left_out(cmd, s, p)) return void(st_dispatches++);
     const VkPipeline pipe = cpipe();
     if (!pipe) SKIP_HERE();
     dump_ssbos(cmd, p, "before");

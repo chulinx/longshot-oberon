@@ -38,7 +38,7 @@ ncores() { if command -v nproc > /dev/null 2>&1; then nproc; else sysctl -n hw.n
 export LC_ALL=C
 
 TITLE_ID=PPSA93339
-VERSION=4.6.0
+VERSION=4.7.0
 # (the game's program as the build lifts it, decompressed: the same from any good dump of 1.1.1)
 EXEFS_SHA256="2591fb99008d0814f8056c3f36b36790048ed857ff0ae2bb3a4c1e37b960a4de  main
 94c154d83cbaca00d092958cc2b3a0494d7308fe49de8cb33ece7e9e67303ea7  main.npdm
@@ -80,11 +80,21 @@ cd "$root"
 logs="$root/work/logs"
 mkdir -p "$logs"
 
-run() {   # log-name command...: quiet while it works, the end of its log when it fails
-    local log="$logs/$1.log" start=$SECONDS
+run() {   # log-name command...: quiet while it works, the end of its log when it fails. (2026-12-31, CRASH1) A program that crashed is started again, twice at most
+    local log="$logs/$1.log" start=$SECONDS try code
     shift
-    "$@" > "$log" 2>&1 || { tail -n 40 "$log" >&2; die "that step failed; the whole log: $log"; }
-    note "done in $(( SECONDS - start )) s"
+    for try in 1 2 3; do
+        code=0
+        "$@" > "$log" 2>&1 || code=$?
+        case $code in
+            0) note "done in $(( SECONDS - start )) s"; return 0 ;;
+            132 | 133 | 134 | 135 | 136 | 138 | 139) ;;   # (SIGILL, SIGTRAP, SIGABRT, SIGFPE, SIGSEGV; SIGBUS on Linux and on macOS)
+            *) tail -n 40 "$log" >&2; die "that step failed; the whole log: $log" ;;
+        esac
+        (( try == 3 )) || note "the program crashed (signal $(( code - 128 ))): started again, try $(( try + 1 )) of 3"
+    done
+    tail -n 40 "$log" >&2
+    die "that step crashed three times; the whole log: $log"
 }
 
 step "this PC"
@@ -346,7 +356,17 @@ for attempt in 1 2; do
     if PS5_VK_PGO="$vk_pgo" PS5_VK_LTO=thin "$python" -I ps5/build.py --jobs "$jobs" 2>&1 | tee "$logs/title.log"; then
         break
     fi
-    (( attempt < 2 )) || die "the title was not built twice; the whole log: $logs/title.log (if the compiler was killed for want of memory, use --jobs 2 or --jobs 1)"
+    if (( attempt == 2 )); then
+        # (2026-12-31, CRASH1) The compiler finds an error in one or two files of the translated game: they were damaged when they were written. A step that is done is
+        # not done again, so every later build would stop at them too: the translation's mark goes, and the next run makes it again. (In more files than that: a header)
+        damaged=$(sed -nE 's/^(work\/lift\/[^:]+):[0-9]+:[0-9]+: (fatal )?error:.*/\1/p' "$logs/title.log" | sort -u)
+        if [[ -n $damaged ]] && (( $(printf '%s\n' "$damaged" | wc -l) <= 2 )); then
+            rm -f work/lift/.done
+            die "the translated game has an error in it, so it was damaged when it was written: ${damaged//$'\n'/, }
+Run the same command again: it translates the game again first, and keeps what else compiled."
+        fi
+        die "the title was not built twice; the whole log: $logs/title.log (if the compiler was killed for want of memory, use --jobs 2 or --jobs 1; if the same error comes back each time, delete the work folder and build again)"
+    fi
     note "the title's build failed (the end of its log is above): trying once more, with what compiled kept"
 done
 title="$root/dist/$TITLE_ID"

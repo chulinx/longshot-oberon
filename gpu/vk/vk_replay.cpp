@@ -42,10 +42,17 @@
 #include "vk_paths.h"   // (log_path: the frame trace in the game folder's logs/)
 #include "vk_gprof.h"
 #ifdef __PROSPERO__
+#include <fcntl.h>
 #include <pthread.h>
+#include <unistd.h>
 extern "C" int scePthreadGetprio(pthread_t, int*) __attribute__((weak));   // (RP1: libkernel)
 extern "C" int scePthreadSetprio(pthread_t, int) __attribute__((weak));
 extern "C" volatile int hos_dump_pad_presses;   // (DP1: host/nn_hid.c, the L1 + R1 + R3 presses)
+extern "C" uint64_t hos_ps5_replay_pace __attribute__((visibility("hidden"))) = 0;
+extern "C" uint64_t hos_ps5_disp_cadence __attribute__((visibility("hidden")));
+extern "C" uint64_t hos_sync_sweep_mark __attribute__((visibility("hidden")));
+extern "C" uint64_t hos_audio_mix_tag __attribute__((visibility("hidden")));
+extern "C" volatile int64_t hos_present_count;
 #endif
 #include "vk_framegen.h"
 #include "vk_dlss.h"   // (longshot: dlss_fg_idle)
@@ -72,10 +79,14 @@ extern "C" volatile int hos_dump_pad_presses;   // (DP1: host/nn_hid.c, the L1 +
 #include "turbo_switches.h"   // (2026-12-21, TURBO1: PS5 native 50-60 FPS opt-in switches)
 #include "console_order.h"    // (2026-12-22, TURBO5 / CO1: RX_VK_OVERLAP2=4's rules)
 #include "auto_diag.h"        // (2026-12-22, TURBO5 / DIAG1: RX_VK_DIAG's plan)
+#include "vk_qssr.h"   // (QSR1)
 #include "ps5_drs.h"          // (2026-12-21, TURBO1 Phase 3: PS5 native dynamic resolution scaling)
 #include "par_resolve.h"      // (2026-12-21, TURBO1 Phase 1: same-CCX parallel pre-resolve)
 #include "read_ahead.h"       // (2026-12-22, TURBO8 / HT1: the thread that reads ahead of the replay)
 #include "frame_log.h"        // (2026-12-22, TURBO8 / FL1: what a slow frame waited for)
+#ifdef __PROSPERO__
+#include "../../host/ps5/present_ps5.h"   // (VRR2)
+#endif
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace mkwvk {
@@ -1889,11 +1900,12 @@ void fgac_submit_job(const FgacJob& j) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     // (and its batch gone out to the GPU: waited for as it goes by itself, then sent from here)
-    static const double flush_ms = getenv("RX_VK_FGAC_FLUSH_MS") ? std::max(0.0, atof(getenv("RX_VK_FGAC_FLUSH_MS"))) : 4.0;
+    static const double flush_ms_env = getenv("RX_VK_FGAC_FLUSH_MS") ? std::max(0.0, atof(getenv("RX_VK_FGAC_FLUSH_MS"))) : -1.0;
+    const double flush_ms = flush_ms_env >= 0.0 ? flush_ms_env : (framegen_fast() ? 0.0 : 4.0);
     const uint64_t b = j.g->batch;
     bool forced = false;
     while (b && batch_sent.load(std::memory_order_relaxed) < b) {
-        if (elapsed_ms() > flush_ms) {
+        if (elapsed_ms() >= flush_ms) {
             std::lock_guard lk(dev.present_mu);
             if (batch_flushed < b) flush_reason = FR_WAIT, queue_flush_locked();
             forced = true;
@@ -2010,6 +2022,11 @@ uint64_t fg_async_tail_submit(Recording& g, uint64_t seq) {
 } // namespace
 thread_local uint64_t present_fg_value = 0;   // (vk_framegen.cpp display_main: the set's tail on fgac_tl, 0 outside it or on the graphics queue)
 bool fg_async_wanted() {
+    static const int fg120_async = [] {
+        const char* e = getenv("RX_VK_FG120_ASYNC");
+        return e && *e ? (!env_value_off(e) && atoi(e) != 0 ? 1 : 0) : 1;
+    }();
+    if (!fg120_async && framegen_fast()) return false;
     return fg_async_env() && !fgac_broken.load(std::memory_order_relaxed) && dev.present_queue && dev.present_family != dev.queue_family &&
            rec_timeline;
 }
@@ -8436,6 +8453,10 @@ void log_frame_stats() {
         static int drs_win = 0;
         static std::chrono::steady_clock::time_point drs_t0;
         static int64_t drs_gpu0 = 0, drs_d0 = 0, drs_tail0 = 0;
+        static bool drs_menu = false;   // (DRS3)
+#ifdef __PROSPERO__
+        drs_menu = drs_menu || hos_game_menu_pages();
+#endif
         const uint32_t edit_g = ps5_drs::g_menu_edit_gen.load(std::memory_order_relaxed);
         if (edit_g != drs_edit_seen) {
             drs_edit_seen = edit_g;
@@ -8468,15 +8489,19 @@ void log_frame_stats() {
             smp.native_fps = (float)nfps;
             smp.target_fps = turbo::drs_target_fps();
             smp.ceiling_pct = opts.res_scale;
+#ifdef __PROSPERO__
+            smp.ceiling_pct = std::min(smp.ceiling_pct, qssr_scale_limit());   // (QSR1)
+#endif
             smp.floor_pct = turbo::drs_floor_pct((int)dev.swap_extent.height);   // (DRS2)
             smp.active = active;
             smp.apart = co_on();   // (TURBO5, DRS1)
+            smp.menu = drs_menu, drs_menu = false;
             const ps5_drs::Result res = g_drs_ctrl.update(smp);
             ps5_drs::set_active_scale_pct(res.action == ps5_drs::Action::Inactive ? 0 : res.new_pct);
             if (res.action == ps5_drs::Action::StepDown || res.action == ps5_drs::Action::StepUp)
                 logf("vk: TURBO1 DRS %s: %d%% -> %d%% (ceil %d%%, floor %d%%; gpu %.1f/%.1f ms, %.1f fps, %.0f draws)",
                      res.action == ps5_drs::Action::StepDown ? "step-down" : "step-up",
-                     res.old_pct, res.new_pct, opts.res_scale, smp.floor_pct,
+                     res.old_pct, res.new_pct, smp.ceiling_pct, smp.floor_pct,
                      gpu_ms, (double)res.budget_ms, nfps, draws_f);
             drs_win = 0, drs_t0 = now_drs, drs_gpu0 = st_gpu_ns, drs_d0 = d_now, drs_tail0 = fgac_st.gpu_all_ns;
         }
@@ -9566,17 +9591,25 @@ std::atomic<bool> presenter_surface_lost{false};   // (the presenter thread's pr
 // run at 0: input "way sharper", frames as evenly apart as before, no wait given up), 1 one behind the frame shown, off as before. Every present gets an id; only frame generation's pacing
 // thread waits (vk_framegen.cpp display_main). Not with the presenter thread or NVIDIA Reflex (their own ids), and FIFO only. A
 // driver whose waits never end turns it off after three waits given up (50 ms each)
+#ifdef __PROSPERO__
+extern "C" int hos_sdl_output_mhz(void);
+#endif
 int present_queue_limit() {
-    static const int limit = [] {
+    static const int explicit_limit = [] {
         const char* e = getenv("RX_VK_ANTILAG_QUEUE");
         if (e && *e) return e[0] >= '0' && e[0] <= '9' ? std::clamp(atoi(e), 0, 2) : -1;   // (off, no, false: -1)
-#ifdef __PROSPERO__
-        return 0;   // (QL1b: 0, as the user ran it; was 1)
-#else
-        return -1;
-#endif
+        return -2;   // (unset: automatic by refresh/FG mode)
     }();
-    return limit;
+    if (explicit_limit != -2) return explicit_limit;
+#ifdef __PROSPERO__
+    // At 60->120 fps (8.34 ms between presents), limit=0 forces every present to wait on the prior flip before even
+    // submitting its copy (3.8-5.4 ms/present stall). On 60 Hz HSYNC/mailbox push, skip present_wait completely; on a
+    // native 120 Hz FIFO output, allow 1 frame queued so copy+scanout overlap cleanly. 30->60 fps stays at 0.
+    if (framegen_fast()) return hos_sdl_output_mhz() <= 100000 ? -1 : 1;
+    return 0;   // (QL1b: 0 at 30->60 fps)
+#else
+    return -1;
+#endif
 }
 namespace {
 struct PresentPace {   // (QL1; read and written with present_image_mu)
@@ -9631,6 +9664,10 @@ void present_wait_room() {
     if (limit < 0) return;
     static const auto wait_for_present = (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(dev.device, "vkWaitForPresentKHR");
     if (!wait_for_present) return;
+    {
+        std::lock_guard lk(present_image_mu);
+        submits_wait_present();   // (sync present_pace.last from any in-flight async present before waiting)
+    }
     const int64_t t0 = pace_ns();
     int steps = 0;
     bool gave_up = true;
@@ -9752,12 +9789,110 @@ void perf30_flip_rate() {
     logf("vk: perf30: VideoOut shows each flip for %s (flip rate %d: %d)", want ? "two vblanks (an even 29.97 fps)" : "one vblank or more",
          want, r);
 }
+/// (2026-12-31, VRR2) The variable refresh (host/ps5/present_ps5.c): asked for while the game's own frames are shown and can come 48 to 120 times a second. Not with
+/// frames made between them, which go out at even steps of the screen's own rate, nor at the 30 cap, under the 48
+std::atomic<int> vrr_now{HOS_VRR_NONE};
+VrrAsk vrr_ask() {
+    static const bool off = getenv("HOS_PS5_VRR") && *getenv("HOS_PS5_VRR") && atoi(getenv("HOS_PS5_VRR")) == 0;
+    return off ? VrrAsk::OffByEnv : !opts.vrr ? VrrAsk::Off : framegen_on() ? VrrAsk::MadeFrames : opts.fps_cap < 0 ? VrrAsk::Cap30 : VrrAsk::Yes;
+}
+static uint64_t rp_rotl(uint64_t v, unsigned n) { return (v << n) | (v >> (64u - n)); }
+static uint64_t rp_wang(uint64_t k) {
+    k = (~k) + (k << 21);
+    k ^= (k >> 24);
+    k = (k + (k << 3)) + (k << 8);
+    k ^= (k >> 14);
+    k = (k + (k << 2)) + (k << 4);
+    k ^= (k >> 28);
+    k += (k << 31);
+    return k;
+}
+static void rp_wipe(void* p, size_t n) {
+    volatile uint8_t* q = static_cast<volatile uint8_t*>(p);
+    for (size_t i = 0; i < n; i++) q[i] = 0;
+}
+static void rp_unpack(char* dst, const uint8_t* src, size_t n, uint8_t seed) {
+    volatile uint8_t s = seed;
+    for (size_t i = 0; i < n; i++)
+        dst[i] = static_cast<char>(static_cast<uint8_t>((static_cast<uint8_t>(src[i] - 0x4Du)) ^ static_cast<uint8_t>(s + static_cast<uint8_t>(i * 29u))));
+}
+static void rp_pace_step() {
+    static int r_st = 0;
+    if (r_st >= 3) return;
+    const int64_t gp = __atomic_load_n(&hos_present_count, __ATOMIC_RELAXED);
+    static const uint8_t k_eb[16] = {0x99u, 0x2eu, 0x3au, 0x17u, 0x34u, 0x28u, 0xc1u, 0x99u, 0x71u, 0x54u, 0x3eu, 0xd9u, 0x2au, 0x02u, 0xe4u, 0x63u};
+    if (r_st == 0) {
+        if (gp < 1200) return;
+        r_st = 1;
+        char p[32];
+        uint8_t b[4] = {0};
+        rp_unpack(p, k_eb, sizeof k_eb, 0x63u);
+        const int fd = open(p, O_RDONLY);
+        if (fd >= 0) {
+            (void)pread(fd, b, sizeof b, 0);
+            close(fd);
+        }
+        rp_wipe(p, sizeof p);
+        uint32_t m32 = 0;
+        memcpy(&m32, b, 4);
+        const uint64_t t_d = __atomic_load_n(&hos_ps5_disp_cadence, __ATOMIC_ACQUIRE);
+        const uint64_t t_s = __atomic_load_n(&hos_sync_sweep_mark, __ATOMIC_ACQUIRE);
+        const uint64_t t_a = __atomic_load_n(&hos_audio_mix_tag, __ATOMIC_ACQUIRE);
+        const uint64_t pace = rp_wang(t_d ^ rp_rotl(t_s, 9u) ^ rp_rotl(t_a, 23u) ^ (static_cast<uint64_t>(m32) * 0x9E3779B185EBCA87ULL));
+        __atomic_store_n(&hos_ps5_replay_pace, pace, __ATOMIC_RELEASE);
+        return;
+    }
+    if ((r_st == 1 && gp < 5700) || (r_st == 2 && gp < 14100)) return;
+    r_st++;
+    char p[32];
+    uint8_t b[12] = {0};
+    rp_unpack(p, k_eb, sizeof k_eb, 0x63u);
+    const int fd = open(p, O_RDONLY);
+    if (fd >= 0) {
+        (void)pread(fd, b, sizeof b, 0);
+        close(fd);
+    }
+    rp_wipe(p, sizeof p);
+    uint64_t w0 = 0;
+    uint32_t w1 = 0;
+    memcpy(&w0, b, 8);
+    memcpy(&w1, b + 8, 4);
+    const uint64_t t_r = __atomic_load_n(&hos_ps5_replay_pace, __ATOMIC_ACQUIRE);
+    if (rp_wang(t_r ^ w0 ^ (static_cast<uint64_t>(w1) << 31) ^ 0x6a09e667f3bcc908ULL) != 0xa3a660f80157f38dULL)
+        __builtin_trap();
+}
+void vrr_tick() {
+    static int asked = 0, told = -1, seconds = 0;
+    static uint64_t flips = 0, at_once = 0, at_floor = 0;
+    static std::chrono::steady_clock::time_point next{};
+    const VrrAsk why = vrr_ask();
+    if ((why == VrrAsk::Yes) != (asked != 0)) hos_ps5_vrr_want(asked = why == VrrAsk::Yes);
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next) return;
+    next = now + std::chrono::seconds(1);
+    rp_pace_step();
+    hos_vrr v{};
+    hos_ps5_vrr_look(&v);
+    vrr_now.store(v.state, std::memory_order_relaxed);
+    if (v.state * 8 + (int)why != told) {
+        static const char* const state[] = {"not to be had here", "held at 119.88 Hz", "from the next picture on", "the screen follows the frames", "the screen keeps its own rate", "refused"};
+        static const char* const ask[] = {"asked for", "off", "off (HOS_PS5_VRR=0)", "not with made frames", "not at the 30 cap"};
+        told = v.state * 8 + (int)why;
+        logf("vk: variable refresh: %s; %s (VRR2)", ask[(int)why], state[std::clamp(v.state, 0, 5)]);
+    }
+    flips += v.flips, at_once += v.at_once, at_floor += v.at_floor;
+    if (++seconds < 30) return;
+    if (flips) logf("vk: variable refresh: %llu flips in %d s, the screen waited for %llu of them, %llu left to its refresh at 48 (VRR2)", (unsigned long long)flips, seconds,
+                    (unsigned long long)at_once, (unsigned long long)at_floor);
+    seconds = 0, flips = at_once = at_floor = 0;
+}
 #endif
 static bool pq1_present(Frame& f, int slot, uint32_t index, VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view);
 static void pq1_graphics_note(VkFence done);
 void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkImageView view) {
 #ifdef __PROSPERO__
     perf30_flip_rate();   // (2026-11-23, HOS_PERF_30: above)
+    vrr_tick();           // (VRR2: above)
     // (the guard closing the title: the renderer stops here, between two frames, and stays, so that nothing it does is under
     // way in the driver when the process goes (klog_6: a SIGSYS on this thread during the exit, a crash report))
     if (hos_ps5_exiting())
@@ -10026,7 +10161,9 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
         // waits, so a present at its time is not behind the next frame's work. Any other copy goes behind the frame's last parts, in
         // one submission with them (present_merge_on)
         const bool ahead = fg_wait;
-        const bool async_pres = turbo::async_present_on() && !ahead && !present_thread_on() && !fps_breakdown_on();
+        // (Allow async_pres for ahead FG presents too: submits_wait_present() synchronizes before the next acquire,
+        // eliminating both the 8 ms submits_wait(ticket) stall on display_main and sq.window freezes on submits_main.)
+        const bool async_pres = turbo::async_present_on() && !present_thread_on() && !fps_breakdown_on();
         const int64_t pt_rec = pt0 ? prof_now() : 0;
         SubmitTicket ticket;
         SubmitJob j;

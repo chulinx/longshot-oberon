@@ -6,6 +6,7 @@
 *.xci
 *.keys
 [Ll]ossless.dll
+*[Mm]fsr2b*
 # ---- the bundled build tools (in the release zip, not in git) ----
 /deps/
 # ---- build leftovers ----

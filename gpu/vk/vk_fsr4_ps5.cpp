@@ -209,7 +209,7 @@ uint64_t memory() { return st().up ? st().up->bytes() : 0; }
 // (hdr: the chain gives it linear light, not the square root FSR 3.1 is given: the network brings light to its own scale. retry: a frame without
 // room for its constants is that frame's alone)
 const TemporalEngine kEngine{.name = "AMD FSR 4", .short_name = "FSR 4", .start = start, .prepare = prepare, .evaluate = evaluate, .release = let_go,
-                             .memory = memory, .hdr = [] { return true; }, .fsr_depth = true, .retry = true};
+                             .memory = memory, .hdr = [] { return true; }, .fsr_depth = true, .retry = true, .direct_output = true};
 
 uint64_t f4_mix(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
