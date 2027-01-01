@@ -25,7 +25,7 @@
   <tr>
     <td><a href="#settings">Settings</a></td>
     <td><a href="#custom-implementations">Custom implementations</a></td>
-    <td><a href="#my-own-manual-fixes-and-tests">Manual fixes and tests</a></td>
+    <td><a href="#manual-fixes-and-tests">Manual fixes and tests</a></td>
   </tr>
   <tr>
     <td><a href="#build-from-source">Build from source</a></td>
