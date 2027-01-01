@@ -19,7 +19,8 @@
      HOS_PS5_PULSE=0 (disable Pulse of Time layer), HOS_PS5_AUDIO_HAPTICS=0 (disable Layer 1 audio-to-haptics),
      HOS_PS5_RENHDRUM_CRISP=0, HOS_PS5_RENHDRUM_MOTOR=0, HOS_PS5_SPEAKER_ACCENTS=0,
      HOS_PS5_TRIGGER_PULSE_L2=0 (HAP3: the left trigger's short pulses not over the shield's weight),
-     HOS_PS5_TRIGGERS_IN_MENUS=1 (HAP4: the triggers keep their effects in the menus). */
+     HOS_PS5_TRIGGERS_IN_MENUS=1 (HAP4: the triggers keep their effects in the menus),
+     HOS_PS5_TRIGGER_PULSE_UNTOUCHED=1 (HAP5: the short pulses go to a trigger nobody pulls, too). */
 #include "../hos.h"
 #include "../pad_speaker.h"
 #include "../../gpu/vk/vk_api.h"   /* (HOS_OPT_PAD_*) */
@@ -123,6 +124,8 @@ static FeelRuntime *rt_ensure(void) {
             rt->synth.audio_layer_on = pulse_on && audio_hap_on;
             pot_init(&rt->pot, guest_peek, POT_MAIN_BASE);
             rt->pot.pulse_over_weight = env_default_on("HOS_PS5_TRIGGER_PULSE_L2");
+            const char *untouched = getenv("HOS_PS5_TRIGGER_PULSE_UNTOUCHED");
+            rt->pot.pulse_untouched = untouched && atoi(untouched) > 0;
             ren_tri_init(&rt->tri[0]);
             ren_tri_init(&rt->tri[1]);
             __atomic_store_n(&g_rt, rt, __ATOMIC_RELEASE);

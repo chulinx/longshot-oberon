@@ -254,3 +254,4 @@ RX_VK_TURBO=1
 #HOS_PS5_MIC_FIR=0          # the microphone's filters a step at a time, as the game has them (30 to 50 fps while a loud note lasts)
 #HOS_SYNC_TABLE_SWEEP=0     # the game's finished locks and events keep their memory (some 4 MB a minute of play)
 #HOS_PS5_TRIGGER_PULSE_L2=0 # with a shield in hand the left trigger has its weight alone, without the short kicks of a swing or a hit
+#HOS_PS5_TRIGGER_PULSE_UNTOUCHED=1 # those kicks go to a trigger you are not pulling, too: nothing is felt there, but its motor is heard at every swing (as in the first zip of 4.7.0)

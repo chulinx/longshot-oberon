@@ -194,6 +194,8 @@ typedef struct {
     int trig_l2_owns;      /* 1 = Pulse of Time actively drives L2 (Tier 2), 0 = allow RenHDrum TriTrigger */
     int trig_r2_owns;      /* 1 = Pulse of Time actively drives R2 (Tier 2) */
     int pulse_over_weight; /* (HAP3) 1 = the left trigger's short pulses play over the shield's steady weight; set after pot_init, which clears it */
+    int pulse_untouched;   /* (HAP5) 1 = the short pulses go to a trigger nobody pulls, too; set after pot_init */
+    int pulled[2];         /* (HAP5) whether L2, R2 is pulled, as RenHDrum tells it */
     int free_triggers;     /* 1 = pause / menu / dialogue / loading / cutscene: force both triggers OFF */
     uint8_t out_r, out_g, out_b;
     int out_light_valid;

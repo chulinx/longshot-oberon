@@ -1216,6 +1216,13 @@ void pot_update(PotEngine *e, const PotSnapshot *snap, const PotInput *in, PotSy
     }
 
     /* ---- Dual Adaptive Triggers (L2 + R2) + Quad Pulses ---- */
+    /* (2027-01-01, HAP5) A buzz that begins past a trigger's rest cannot be felt on one that nobody pulls. All it does there is send the motor out to its place and back, a whirr in
+       the controller at every swing. So it goes to a trigger only while that is pulled. HOS_PS5_TRIGGER_PULSE_UNTOUCHED=1: to both, as before */
+    for (int i = 0; i < 2; i++) {
+        const int depth = (int)((i ? in->r2 : in->l2) * 255.0f);
+        e->pulled[i] = e->pulled[i] ? depth >= 4 : depth > 12;   /* (RenHDrum's own measure: TRI_HOLD_ON, TRI_HOLD_OFF) */
+    }
+    const int l_feels = e->pulled[0] || e->pulse_untouched, r_feels = e->pulled[1] || e->pulse_untouched;
     if (triggers_on) {
         if (talk || in_event || music || (s.max_life > 0 && s.life <= 0)) {
             e->free_triggers = 1;
@@ -1239,7 +1246,7 @@ void pot_update(PotEngine *e, const PotSnapshot *snap, const PotInput *in, PotSy
                 e->trig_r2_owns = 1;
                 if (v_has(e, V_HOOK_SHOOT)) {
                     /* Chain rattling out/back */
-                    e->trig_r2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 1, 5, 32, 0};
+                    if (r_feels) e->trig_r2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 1, 5, 32, 0};
                 } else {
                     /* Crisp mechanical latch trigger break */
                     e->trig_r2 = (RenTriggerEffect){REN_TRIG_WEAPON, 3, 6, 7, 0};
@@ -1272,7 +1279,7 @@ void pot_update(PotEngine *e, const PotSnapshot *snap, const PotInput *in, PotSy
                 e->trig_l2_owns = 1;
                 e->trig_r2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 0, 7, 26, 0};
                 e->trig_l2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 0, 7, 26, 0};
-            } else if (now_ms < e->tick_r_until_ms) {
+            } else if (now_ms < e->tick_r_until_ms && r_feels) {
                 e->trig_r2_owns = 1;
                 e->trig_r2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 1, 6, 45, 0};
             }
@@ -1299,11 +1306,11 @@ void pot_update(PotEngine *e, const PotSnapshot *snap, const PotInput *in, PotSy
             /* --- Quad directional pulses overlay (weapon swings, hits, parries, hooves, climbs) --- */
             uint8_t ql = 0, qr = 0, qf = 45;
             quad_sample(e, now_ms, &ql, &qr, &qf);
-            if (ql > 0 && (!e->trig_l2_owns || l2_steady)) {
+            if (ql > 0 && l_feels && (!e->trig_l2_owns || l2_steady)) {
                 e->trig_l2_owns = 1;
                 e->trig_l2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 1, ql, qf, 0};
             }
-            if (qr > 0 && !e->trig_r2_owns) {
+            if (qr > 0 && r_feels && !e->trig_r2_owns) {
                 e->trig_r2_owns = 1;
                 e->trig_r2 = (RenTriggerEffect){REN_TRIG_VIBRATION, 1, qr, qf, 0};
             }

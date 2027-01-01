@@ -247,6 +247,8 @@ Built for this port, for the base PS5. Each has a switch to turn it off. They ar
   channel a hand. 4.7.0: the tones, the motors' stand-in and the triggers' kicks are those of [RenHDrum](https://github.com/trzz1214/RenHDrum) v0.8.1, in C
   (`host/ps5/renhdrum_ps5.c`), and what the hero does is felt in the hands, the triggers and the light bar as in
   [Pulse of Time](https://github.com/Balemuni/pulse-of-time) (`host/ps5/pulse_of_time.c`).
+  The short kicks of a swing or a hit go only to a trigger that is pulled (`HAP5`, in 4.7.0 from its second zip on). On one nobody touched they
+  could not be felt, and its motor was heard running out and back at every swing (`HOS_PS5_TRIGGER_PULSE_UNTOUCHED=1`: as before).
 - **The sky fix.** New half-screen depth images start at "far" (1.0) instead of 0.0, so the open field clouds no longer
   drop out for single frames and  they no longer flash.
 - **Depth-comparison dummy.** Empty shadow-map slots read as lit, not black: correct shading where the game binds none.
